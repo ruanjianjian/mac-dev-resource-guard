@@ -409,13 +409,11 @@ def gemini_logged_in(home, env=None):
     source = os.environ if env is None else env
     if source.get('GEMINI_API_KEY') or source.get('GOOGLE_API_KEY'):
         return True
-    base = Path(home) / '.gemini'
-    if (base / 'oauth_creds.json').is_file():
-        return True
+    creds = Path(home) / '.gemini/oauth_creds.json'
     try:
-        settings = json.loads((base / 'settings.json').read_text())
-        return bool((settings.get('security') or {}).get('auth', {}).get('selectedType'))
-    except (OSError, ValueError, AttributeError):
+        data = json.loads(creds.read_text()) if creds.is_file() else None
+        return isinstance(data, dict) and bool(data)
+    except (OSError, ValueError):
         return False
 
 
@@ -661,7 +659,7 @@ def run_gemini(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=
         session, words, resume = known['session'], prompt + AGAIN, True
     else:
         session, words, resume = str(uuid.uuid4()), (FIRST if main else SUB) + prompt, False
-    command = [str(binary), '-p', words, '-o', 'json', '--approval-mode', 'yolo']
+    command = [str(binary), '-p', words, '-o', 'json', '--approval-mode', 'yolo', '--skip-trust']
     if model:
         command += ['-m', model]
     if resume:
@@ -2168,7 +2166,18 @@ def open_session(home, now=None, run=subprocess.run):
 
 
 def login(home, run=subprocess.run):
-    """AC-12: one sign-in to Claude Code in Terminal (the browser does the rest), so emergencies need nobody."""
+    """AC-12: one sign-in in Terminal (the browser does the rest), so emergencies need nobody."""
+    cfg = tiers_config.load(home)
+    if cfg.get('emergency_runner') == 'gemini' or (cfg.get('agent_app') == 'antigravity' and not cfg.get('emergency_runner')):
+        binary = gemini_binary(home)
+        if binary is None:
+            return dict(status='missing', message='没找到 gemini 命令：先安装 Gemini CLI（brew install gemini-cli）后再试')
+        state_root(home).mkdir(parents=True, exist_ok=True)
+        script = command_file(state_root(home) / 'gemini-login.command',
+                              ['echo "登录一次 Gemini CLI，资源看板告急时就能自己叫它来。浏览器里授权完，输入 /quit 退出即可。"',
+                               'exec {}'.format(shlex.quote(str(binary)))])
+        run(['/usr/bin/open', '-a', 'Terminal', str(script)], capture_output=True, timeout=30)
+        return dict(status='ok', message='已打开终端：在浏览器里完成 Gemini CLI 授权即可')
     binary = claude_binary(home)
     if binary is None:
         return dict(status='missing', message='没找到 Claude Code：装好 Claude 桌面 App 后再试')

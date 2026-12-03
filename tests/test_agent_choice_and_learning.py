@@ -63,7 +63,7 @@ class AgentChoiceAndLearningTest(unittest.TestCase):
         gem.write_text('#!/bin/sh\n')
         gem.chmod(0o755)
         (self.home / '.gemini').mkdir(parents=True)
-        (self.home / '.gemini/oauth_creds.json').write_text('{}')
+        (self.home / '.gemini/oauth_creds.json').write_text('{"access_token": "ok"}')
         with mock.patch.object(E, 'claude_binary', return_value=None), \
              mock.patch.object(E, 'codex_binary', return_value=None), \
              mock.patch.object(E, 'gemini_binary', return_value=gem):
