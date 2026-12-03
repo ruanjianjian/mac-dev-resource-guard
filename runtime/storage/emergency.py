@@ -2168,6 +2168,7 @@ def open_session(home, now=None, run=subprocess.run):
 
 def login(home, run=subprocess.run):
     """AC-12: one sign-in in Terminal (the browser does the rest), so emergencies need nobody."""
+    import tiers_config
     cfg = tiers_config.load(home)
     if cfg.get('emergency_runner') == 'gemini' or (cfg.get('agent_app') == 'antigravity' and not cfg.get('emergency_runner')):
         binary = gemini_binary(home)
