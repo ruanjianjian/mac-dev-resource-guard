@@ -421,17 +421,18 @@ RUNNER_NAMES = {'gemini': 'Gemini（Neon）', 'claude': 'Claude', 'codex': 'Code
 
 
 def runners(home, preferred, env=None, run=subprocess.run, runner_pref=None):
-    """Agents that can start without anyone at the keyboard, the explicitly chosen one first."""
-    order = []
+    """Agents that can start without anyone at the keyboard; an explicit runner_pref never silently falls back."""
     if runner_pref in ('gemini', 'claude', 'codex'):
-        order.append(runner_pref)
-    if preferred == 'antigravity' and 'gemini' not in order:
-        order.append('gemini')
-    elif preferred in ('claude', 'codex') and preferred not in order:
-        order.append(preferred)
-    for name in ('claude', 'codex', 'gemini'):
-        if name not in order:
-            order.append(name)
+        order = [runner_pref]
+    else:
+        order = []
+        if preferred == 'antigravity':
+            order.append('gemini')
+        elif preferred in ('claude', 'codex'):
+            order.append(preferred)
+        for name in ('claude', 'codex', 'gemini'):
+            if name not in order:
+                order.append(name)
     ready = []
     for name in order:
         if name == 'claude' and claude_binary(home) and claude_logged_in(home, env, run):
