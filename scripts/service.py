@@ -387,8 +387,27 @@ def emergency_command(home, a):
         state = emergency.load_state(home)
         cfg = tiers_config.load(home)
         return dict(on=cfg.get('emergency_agent', True), ready=emergency.readiness(home, cfg), running=emergency.running(state, time.time()),
+                    agent_app=cfg.get('agent_app'), emergency_runner=cfg.get('emergency_runner'),
+                    emergency_model=cfg.get('emergency_model'), consecutive_failures=state.get('consecutive_failures', 0),
                     last=state.get('last'), missed=state.get('missed'),
                     starts_today=len([t for t in state.get('starts', []) if time.time() - t < 86400]))
+    if what == 'agent':
+        settings = configure(home)
+        owned = [settings.cache_roots[0], settings.state_root, state_root(home)]
+        changes = {}
+        if target is not None:
+            changes['emergency_runner'] = None if target == 'auto' else target
+        if getattr(a, 'model', None) is not None:
+            changes['emergency_model'] = None if a.model in ('', 'default', 'auto-clear') else a.model
+        cfg = tiers_config.update(home, changes, owned) if changes else tiers_config.load(home, owned=owned)
+        return dict(agent_app=cfg.get('agent_app'), emergency_runner=cfg.get('emergency_runner'),
+                    emergency_model=cfg.get('emergency_model'), ready=emergency.readiness(home, cfg))
+    if what == 'proposals':
+        return dict(items=emergency.open_proposals(home))
+    if what in ('accept', 'reject'):
+        if not target:
+            raise ValueError('用法：emergency {} <提案ID>'.format(what))
+        return emergency.decide_proposal(home, target, accept=(what == 'accept'))
     if what == 'open':
         return emergency.open_session(home)
     if what == 'login':
@@ -405,10 +424,10 @@ def emergency_command(home, a):
         return (emergency.tick(home, cfg, settings, asked=True, words=a.words.strip())
                 or {'status': 'busy', 'message': '上一次处理还没结束，过一会儿再问'})
     if what == 'run':
-        if target not in ('claude', 'codex') or not a.path:
-            raise ValueError('用法：emergency run claude|codex --reason disk|memory|asked|daily|review --path <这次的目录>')
+        if target not in ('gemini', 'claude', 'codex') or not a.path:
+            raise ValueError('用法：emergency run gemini|claude|codex --reason disk|memory|asked|daily|review --path <这次的目录>')
         return emergency.run(home, cfg, settings, a.reason or 'asked', a.path, target)
-    raise ValueError('emergency 后面接 show / stop / move / ask / lesson / done / now / status / open / login / on / off')
+    raise ValueError('emergency 后面接 show / stop / move / ask / lesson / done / now / status / agent / proposals / accept / reject / open / login / on / off')
 
 
 def watch_command(home, what):
@@ -1109,8 +1128,9 @@ def update_now(home, fetch=None, run=subprocess.run):
 def main():
     p=argparse.ArgumentParser(); p.add_argument('action', choices=['activate', 'tick-storage', 'integrate', 'plan', 'target', 'agent-app', 'mole-guard', 'prune', 'enable', 'update',
                                                                     'memory', 'rules', 'rule', 'keep', 'setting', 'review', 'emergency', 'watch', 'env'])
-    p.add_argument('value', nargs='?', help='target: GB to keep free; agent-app: claude or codex; mole-guard: remove; rule/setting: its name')
+    p.add_argument('value', nargs='?', help='target: GB to keep free; agent-app: antigravity, claude or codex; mole-guard: remove; rule/setting: its name')
     p.add_argument('more', nargs='*', help='rule: new action, lock or unlock; setting: new value, lock or unlock; keep: the path')
+    p.add_argument('--model', default=None, help='emergency agent: explicit model slug (e.g. gemini-2.5-pro, auto)')
     p.add_argument('--json', action='store_true', help='plan: print the plan as JSON (the default)')
     p.add_argument('--why', default='', help='why the agent changes the plan (required for the agent)')
     p.add_argument('--evidence', default='', help='memory ids this change rests on, e.g. m3,m7')

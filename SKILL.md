@@ -22,7 +22,7 @@ description: Mac 开发者的磁盘空间管家（资源看板）。安装资源
    curl -fsSL https://raw.githubusercontent.com/ruanjianjian/mac-dev-resource-guard/main/install.sh | RESOURCE_GUARD_ENABLE=yes RESOURCE_GUARD_TARGET=X bash
    ```
    缺 Xcode 命令行工具时脚本会停下并弹出系统安装窗口，让用户装好再跑。后台正在整理时，安装会自己等它做完。
-3. 记下你是谁，以后看板要交接时会打开你：`rgs agent-app claude`（Claude Code）或 `rgs agent-app codex`（Codex）。
+3. 记下你是谁，以后看板要交接时会打开你：`rgs agent-app antigravity`（Antigravity）、`rgs agent-app codex`（Codex）或 `rgs agent-app claude`（Claude Code）。未设置且本机装了多个 agent App 时，面板会在交接时弹窗让用户选择，不再默认打开 Claude。后台自动处理用的 runner 与模型可独立指定：`rgs emergency agent gemini --model auto`（或 `codex` / `claude`，也可在面板「帮你管着 › 高级」里切换）。
 4. 安装输出提示 macOS 会问「资源看板」能否访问外接盘时，转告用户点「允许」（资源看板用本机固定签名，点过一次以后升级不再问）。以后要改目标或单独开关某一项，用户在面板「帮你管着」里点，或告诉你（`rgs setting target 90 --by user --words "用户原话"`）。
 5. 用户不用外接盘、又要求全程后台时：同意后照样带 `RESOURCE_GUARD_ENABLE=yes` 安装，再 `python3 ~/Applications/资源看板.app/Contents/Resources/backend.py checkup-off --ids external`。不打开面板、不重启现有终端或 IDE。
 6. 自动清理固定为 `auto_scope=managed-caches`：只删至少 7 天没用的编译中间缓存，不自动删任务、构建产物或模拟器。开了外接盘、空间低于提醒线时，后台会把闲置满 3 天、改动都已提交并推送的任务整个挪过去（不删，原路径留链接）。关闭自动清理的选择会保留，不要手动改规则。
@@ -99,7 +99,7 @@ description: Mac 开发者的磁盘空间管家（资源看板）。安装资源
 
 - 用户在对话里说了告急时的偏好（例如「开着但 3 小时没人连的，不要关机」），马上记一条：`rgs memory add --kind decision --about emergency --words "原话" --note "告急时不关开着的模拟器"`。
 - 用户想让主 agent 专门看一个问题（比如「近两周哪些任务占了内存却不必要」）：`rgs emergency review --words "用户原话"`。主 agent 会带着近两周的证据来：内存时间线、每轮告急时谁在占用、各会话做过的任务。它用证据回答，用 propose 出新方案，答完一定会通知用户。
-- 用户不想让你告急时自己来：`rgs emergency off`（`on` 打开）。最近一次怎么样：`rgs emergency status`。用户想看你上次是怎么处理的：`rgs emergency open`（Codex 在它的 App 里打开那段对话，Claude 在终端里接着聊），封面那一行和通知也能直接点开。
+- 用户不想让你告急时自己来：`rgs emergency off`（`on` 打开）。最近一次怎么样：`rgs emergency status`。查看或处理学习到的策略建议：`rgs emergency proposals`、`rgs emergency accept <id>` / `reject <id>`（也可在面板「帮你管着」里一键采纳或暂不）。用户想看你上次是怎么处理的：`rgs emergency open`（Codex 在它的 App 里打开那段对话，Gemini / Claude 在终端里接着聊），封面那一行和通知也能直接点开。
 - Claude Code 要在终端登录过，后台才能自己跑（桌面 App 的登录不给后台用）。没登录时资源看板改用 Codex；两个都不行，就退回成通知，并一天一次提醒用户登录。想让 Claude 自己来，用户同意后运行 `rgs emergency login`，你不能替用户登录。
 
 ## 4. 通用清理：借力 Mole

@@ -188,7 +188,7 @@ def load(home):
             keep.append(dict(_clean_meta(entry), path=entry['path']))
     meta = dict.fromkeys(META)
     for key, value in _dict(raw.get('meta')).items():
-        if key == 'schedule' and isinstance(value, dict) and value.get('agent') in ('claude', 'codex'):
+        if key == 'schedule' and isinstance(value, dict) and value.get('agent') in ('antigravity', 'gemini', 'claude', 'codex'):
             meta[key] = dict(agent=value['agent'], at=value.get('at') if _number(value.get('at')) else None)
         elif key in META and key != 'schedule' and _number(value):
             meta[key] = value
@@ -566,8 +566,8 @@ def reviews(home):
 def note_schedule(home, agent, now=None):
     """The user's agent put a weekly review in its own scheduler (agent-review); the dashboard's weekly nudge
     then only comes if that review is missed for more than a few days."""
-    if agent not in ('claude', 'codex'):
-        raise ValueError('只认 claude 或 codex 的定时任务')
+    if agent not in ('antigravity', 'gemini', 'claude', 'codex'):
+        raise ValueError('只认 antigravity、gemini、claude 或 codex 的定时任务')
     plan = load(home)
     plan['meta']['schedule'] = dict(agent=agent, at=time.time() if now is None else now)
     save(home, plan, bump=False)
@@ -671,6 +671,46 @@ def reopen(home, why, by='agent'):
     plan['meta']['round_at'] = time.time()
     save(home, plan)
     return _changed(home, by, 'plan', 'settle', '计划', '定稿', '重新打开', why, ())
+
+
+def suggest_adaptations(home, now=None):
+    """Synthesize concrete, evidence-backed strategy adjustments from user behavior and repeated failures."""
+    now = time.time() if now is None else now
+    plan = load(home)
+    mems = memories(home)
+    suggestions = []
+    # 1. Repeatedly ignored ask-rules -> suggest switching to quiet so the panel stops nagging.
+    for rid, spec in RULES.items():
+        entry = plan['rules'].get(rid) or {}
+        if entry.get('locked') or entry.get('action') != 'ask' or 'quiet' not in spec['actions']:
+            continue
+        relevant = [m for m in mems if m.get('kind') == 'decision' and m.get('about') == rid]
+        ignores = [m for m in relevant if m.get('decision') == 'ignored']
+        confirms = [m for m in relevant if m.get('decision') == 'confirmed']
+        if len(ignores) >= 3 and not confirms:
+            suggestions.append(dict(
+                id='adapt:quiet:' + rid,
+                title='减少打扰：{} 改为「只列出、不催」'.format(spec['title']),
+                plan='你已经连续忽略 {} 次这类提醒、从未确认删除；改成「只列出、不催」可减少重复打扰。'.format(len(ignores)),
+                why='基于 {} 条忽略记录自动归纳'.format(len(ignores)),
+                rule_change=dict(rule=rid, action='quiet'),
+            ))
+    # 2. Repeated deletion failures -> surface a diagnostic suggestion instead of retrying blindly.
+    try:
+        ask_state = json.loads((state_dir(home) / 'ask-state.json').read_text())
+    except (OSError, ValueError):
+        ask_state = {}
+    fails = ask_state.get('failed_attempts') or {}
+    repeated = [(k, v) for k, v in fails.items() if isinstance(v, dict) and int(v.get('count', 0)) >= 2]
+    if repeated:
+        titles = '、'.join((v.get('title') or k) for k, v in repeated[:3])
+        suggestions.append(dict(
+            id='adapt:failed-items',
+            title='{} 项反复删不掉，建议暂停重试并交 agent 排查'.format(len(repeated)),
+            plan='{} 多次删除失败，继续勾选只会重复报错；建议右键「不再提醒」或交给 agent 查原因。'.format(titles),
+            why='ask-state 记录连续失败',
+        ))
+    return suggestions
 
 
 def describe(home, cfg=None):

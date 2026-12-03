@@ -197,6 +197,23 @@ def rows_rules(home, now=None):
                          bytes=None, eligible=False, command=None, kind='keep', tag=TAG_WORDS['keep'],
                          reason=('你说先别动' if mine else 'agent 先留着') + (' · ' + entry['why'] if entry.get('why') else ''),
                          outcome='锁住' if mine else '未锁'))
+    try:
+        import emergency
+        seen_titles = set()
+        for prop in emergency.open_proposals(home):
+            seen_titles.add(prop.get('title'))
+            rows.append(dict(id='proposal:' + prop['id'], title=prop.get('title', '策略建议'),
+                             detail=prop.get('plan', ''), category='策略建议', bytes=None, eligible=True,
+                             command=None, kind='ask', tag='待拍板', reason=prop.get('why') or prop.get('plan', ''),
+                             outcome='待确认'))
+        for adapt in agent_plan.suggest_adaptations(home, now=now):
+            if adapt['title'] in seen_titles:
+                continue
+            rows.append(dict(id=adapt['id'], title=adapt['title'], detail=adapt['plan'], category='策略建议',
+                             bytes=None, eligible=True, command=None, kind='ask', tag='学习建议',
+                             reason=adapt['why'], outcome='待确认'))
+    except (ImportError, OSError, ValueError):
+        pass
     return rows
 
 
@@ -406,21 +423,43 @@ def fixture_launchctl(home):
     return launchctl
 
 
+AGENT_APP_TITLES = {'antigravity': 'Antigravity', 'codex': 'ChatGPT（Codex）', 'claude': 'Claude'}
+
+
+def installed_agent_apps():
+    """All installed agent Apps on this Mac, deduplicated by kind."""
+    candidates = [
+        ('antigravity', '/Applications/Antigravity.app'),
+        ('antigravity', str(Path.home() / 'Applications/Antigravity.app')),
+        ('codex', '/Applications/Codex.app'),
+        ('codex', str(Path.home() / 'Applications/Codex.app')),
+        ('codex', '/Applications/ChatGPT.app'),
+        ('claude', '/Applications/Claude.app'),
+        ('claude', str(Path.home() / 'Applications/Claude.app')),
+    ]
+    found, seen = [], set()
+    for kind, path in candidates:
+        if kind not in seen and Path(path).is_dir():
+            seen.add(kind)
+            found.append((kind, path))
+    return found
+
+
 def agent_app(preferred):
-    """The agent App to open: the one the agent recorded at install time, else the first one found."""
-    apps = [('claude', p) for p in ('/Applications/Claude.app', str(Path.home() / 'Applications/Claude.app'))] + \
-           [('codex', p) for p in ('/Applications/ChatGPT.app', '/Applications/Codex.app', str(Path.home() / 'Applications/Codex.app'))]
-    found = [a for a in apps if Path(a[1]).is_dir()]
-    return next((a for a in found if a[0] == preferred), found[0] if found else None)
+    """The agent App to open: the one the user confirmed; never silently defaults to Claude when multiple exist."""
+    found = installed_agent_apps()
+    if preferred:
+        return next((a for a in found if a[0] == preferred), found[0] if found else None)
+    return found[0] if len(found) == 1 else None
 
 
 def handoff_link(kind, words):
     """agent-handoff AC-04: a new conversation in the agent App with the words already in the box; the user presses Return.
 
-    Both Apps only prefill these links, never send them.
+    Apps without a prefill URL scheme (such as Antigravity) return None so the panel copies the prompt and opens the App.
     """
-    base = {'claude': 'claude://code/new?q=', 'codex': 'codex://threads/new?prompt='}[kind]
-    return base + urllib.parse.quote(words, safe='')
+    base = {'claude': 'claude://code/new?q=', 'codex': 'codex://threads/new?prompt='}.get(kind)
+    return (base + urllib.parse.quote(words, safe='')) if base else None
 
 
 def app_version():
@@ -730,8 +769,15 @@ class Adapter:
         owned = [settings.cache_roots[0], settings.state_root, self.state.parent]
         cfg = tiers_config.load(self.home, owned=owned)
         if verb == 'handoff':
+            found = installed_agent_apps()
+            if cfg['agent_app'] is None and len(found) > 1:
+                choices = [dict(id=kind, title=AGENT_APP_TITLES.get(kind, kind), detail=path, category='agent-choice',
+                                bytes=None, eligible=True, reason='', outcome=None,
+                                command=handoff_link(kind, space_plan.AGENT_PROMPT))
+                           for kind, path in found]
+                return dict(status='choose', message=space_plan.AGENT_PROMPT, rows=choices)
             app = agent_app(cfg['agent_app'])
-            name = {'claude': 'Claude', 'codex': 'ChatGPT（Codex）'}.get(app[0], '你的 agent') if app else '你的 agent'
+            name = AGENT_APP_TITLES.get(app[0], '你的 agent') if app else '你的 agent'
             return dict(status='ok' if app else 'missing', message=space_plan.AGENT_PROMPT,
                         rows=[dict(id='app', title=name, detail=app[1] if app else '', category='agent', bytes=None,
                                    eligible=bool(app), reason='', outcome=None,
@@ -763,10 +809,10 @@ class Adapter:
         return dict(status='ok', message=message, rows=rows, eligibleBytes=plan['reach_bytes'], created=plan['at'])
 
     def rules(self, verb, ids, path):
-        """plan-page: the rules as the panel shows them; a click on a lock is the user's own decision."""
+        """plan-page: the rules as the panel shows them; a click on a lock or proposal is the user's own decision."""
         tier_modules()
         sys.path.insert(0, str(engine_root() / 'scripts'))
-        import agent_plan
+        import agent_plan, emergency
         message = ''
         if verb == 'lock':
             if len(ids) != 1 or path not in ('lock', 'unlock') or ':' not in ids[0]:
@@ -777,7 +823,87 @@ class Adapter:
             agent_plan.set_lock(self.home, key, path == 'lock', source='panel', by='user',
                                 words='在「帮你管着」里点了{}'.format('锁' if path == 'lock' else '解锁'))
             message = '已锁住，agent 不会再改它。' if path == 'lock' else '已解锁，agent 可以按你的习惯调整它。'
+        elif verb == 'decide':
+            if len(ids) != 1 or path not in ('accept', 'reject'):
+                return dict(status='rejected', message='建议参数不对，请重新打开「帮你管着」。', rows=[])
+            accept = path == 'accept'
+            item_id = ids[0]
+            if item_id.startswith('proposal:'):
+                res = emergency.decide_proposal(self.home, item_id.split(':', 1)[1], accept=accept)
+                message = res.get('message', '')
+            elif item_id.startswith('adapt:quiet:'):
+                rid = item_id.split(':', 2)[2]
+                if accept:
+                    agent_plan.set_rule(self.home, rid, 'quiet', why='在面板采纳了减少打扰建议',
+                                        by='user', words='采纳了将 {} 改为只列出不催的建议'.format(rid))
+                    message = '已改为「只列出、不催」。'
+                else:
+                    agent_plan.remember(self.home, 'decision', rid, decision='confirmed', source='panel',
+                                        note='用户保留「先问」规则，暂不改为静默')
+                    message = '已保留「先问」。'
+            else:
+                agent_plan.remember(self.home, 'decision', 'adaptation', decision='confirmed' if accept else 'ignored',
+                                    source='panel', note='{}学习建议 {}'.format('采纳' if accept else '暂不采纳', item_id))
+                message = '已记录你的决定。'
         return dict(status='ok', message=message, rows=rows_rules(self.home))
+
+    def agent_settings(self, verb, ids, path):
+        """Read or update foreground agent_app, background emergency_runner and emergency_model."""
+        _, _, tiers_config = tier_modules()
+        import emergency
+        from portable_config import configure
+        settings = configure(self.home)
+        owned = [settings.cache_roots[0], settings.state_root, self.state.parent]
+        message = ''
+        if verb == 'set':
+            changes = {}
+            for item in ids or []:
+                if '=' not in item:
+                    continue
+                k, v = item.split('=', 1)
+                if k == 'app':
+                    changes['agent_app'] = None if v in ('', 'none', 'auto') else v
+                elif k == 'runner':
+                    changes['emergency_runner'] = None if v in ('', 'none', 'auto') else v
+                elif k == 'model':
+                    changes['emergency_model'] = None if v in ('', 'none', 'default') else v
+            if path and '=' in path:
+                k, v = path.split('=', 1)
+                if k == 'model':
+                    changes['emergency_model'] = None if v in ('', 'none', 'default') else v
+            if changes:
+                tiers_config.update(self.home, changes, owned)
+                message = '已更新 agent 设置。'
+        cfg = tiers_config.load(self.home, owned=owned)
+        ready = emergency.readiness(self.home, cfg)
+        state = emergency.load_state(self.home)
+        last = state.get('last') or {}
+        last_err = last.get('error') or ''
+        rows = [
+            dict(id='current:app', title=AGENT_APP_TITLES.get(cfg.get('agent_app'), '未选择（交接时询问）'),
+                 detail=cfg.get('agent_app') or '', category='当前设置', bytes=None, eligible=True,
+                 command=None, outcome=cfg.get('agent_app') or '', reason='点「交给 agent」时打开'),
+            dict(id='current:runner', title=emergency.RUNNER_NAMES.get(cfg.get('emergency_runner'), '自动跟随'),
+                 detail=cfg.get('emergency_runner') or '', category='当前设置', bytes=None, eligible=True,
+                 command=None, outcome=cfg.get('emergency_runner') or '', reason=ready.get('words', '')),
+            dict(id='current:model', title=cfg.get('emergency_model') or '默认模型',
+                 detail=cfg.get('emergency_model') or '', category='当前设置', bytes=None, eligible=True,
+                 command=None, outcome=cfg.get('emergency_model') or '',
+                 reason=('上次失败：' + last_err[:120]) if last_err else '后台自动处理时指定模型'),
+        ]
+        for kind, app_path in installed_agent_apps():
+            rows.append(dict(id='app:' + kind, title=AGENT_APP_TITLES.get(kind, kind), detail=app_path,
+                             category='前台应用', bytes=None, eligible=True, command=None,
+                             outcome='已选' if cfg.get('agent_app') == kind else '', reason=''))
+        for kind in ('gemini', 'codex', 'claude'):
+            avail = ((kind == 'gemini' and emergency.gemini_binary(self.home) is not None) or
+                     (kind == 'codex' and emergency.codex_binary(self.home) is not None) or
+                     (kind == 'claude' and emergency.claude_binary(self.home) is not None))
+            rows.append(dict(id='runner:' + kind, title=emergency.RUNNER_NAMES.get(kind, kind), detail=kind,
+                             category='后台执行', bytes=None, eligible=avail, command=None,
+                             outcome='已选' if cfg.get('emergency_runner') == kind else '',
+                             reason='已安装' if avail else '未安装'))
+        return dict(status='ok', message=message or ready.get('words', ''), rows=rows)
 
     def memory_page(self):
         """What is using memory, what was handled automatically, what can be closed, and what must stay."""
@@ -892,6 +1018,8 @@ class Adapter:
             return self.emergency(verb)
         if family == 'rules':
             return self.rules(verb, [i for i in (ids or '').split(',') if i], path)
+        if family == 'agent':
+            return self.agent_settings(verb, [i for i in (ids or '').split(',') if i], path)
         if family == 'checkup' and verb in ('preview', 'scan', 'firstrun', 'status'):
             # Read-only: a long background checkup must not make the panel's buttons answer "busy".
             return self.checkup(verb, [], path)
@@ -956,8 +1084,8 @@ def main():
                                           'setup-auto-enable', 'setup-auto-disable', 'setup-ask-enable', 'setup-ask-disable',
                                           'pending-preview', 'pending-clean', 'pending-ignore', 'auto-preview',
                                           'checkup-preview', 'checkup-scan', 'checkup-apply', 'checkup-off', 'checkup-firstrun',
-                                          'checkup-status', 'plan-preview', 'plan-target', 'plan-handoff', 'rules-preview', 'rules-lock',
-                                          'emergency-open', 'emergency-login'])
+                                          'checkup-status', 'plan-preview', 'plan-target', 'plan-handoff', 'rules-preview', 'rules-lock', 'rules-decide',
+                                          'agent-settings', 'agent-set', 'emergency-open', 'emergency-login'])
     parser.add_argument('--token')
     parser.add_argument('--path')
     parser.add_argument('--ids', help='Comma-separated pending ids the user ticked')

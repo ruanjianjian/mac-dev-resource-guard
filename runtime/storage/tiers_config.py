@@ -24,8 +24,11 @@ DEFAULTS = {
     'caches_enabled': False,
     'xcode_compile_cache': False,
     'external_root': None,
-    # agent-handoff: which agent App to open when the dashboard hands work over (claude / codex).
+    # agent-handoff: which agent App to open when the dashboard hands work over (antigravity / claude / codex).
     'agent_app': None,
+    # emergency-agent: explicit background runner (gemini / claude / codex) and optional model override.
+    'emergency_runner': None,
+    'emergency_model': None,
     # one-line-install AC-10: install new releases by itself once the Mac is idle.
     'auto_update': True,
     # emergency-agent: start the user's agent by itself when the disk drops below the danger line or memory is tight.
@@ -91,8 +94,14 @@ def load(home, owned=()):
     if not isinstance(names, list) or any(not isinstance(n, str) or not n or '/' in n or n in ('.', '..', '.git') for n in names):
         raise ConfigError('prune_names 必须是目录名列表')
     owned = [Path(p).resolve() for p in owned]
-    if cfg['agent_app'] not in (None, 'claude', 'codex'):
-        raise ConfigError('agent_app 只能是 claude 或 codex')
+    if cfg['agent_app'] not in (None, 'antigravity', 'claude', 'codex'):
+        raise ConfigError('agent_app 只能是 antigravity、claude 或 codex')
+    if cfg['emergency_runner'] not in (None, 'gemini', 'claude', 'codex'):
+        raise ConfigError('emergency_runner 只能是 gemini、claude 或 codex')
+    if cfg['emergency_model'] is not None:
+        if not isinstance(cfg['emergency_model'], str) or not cfg['emergency_model'].strip() or '\n' in cfg['emergency_model']:
+            raise ConfigError('emergency_model 必须是非空单行字符串')
+        cfg['emergency_model'] = cfg['emergency_model'].strip()
     if cfg['external_root'] is not None:
         external_root = Path(str(cfg['external_root']))
         if not external_root.is_absolute() or _too_broad(external_root, home, owned):
