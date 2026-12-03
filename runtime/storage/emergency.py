@@ -98,7 +98,6 @@ STREAK = '这是连续第 {n} 次因为{why}叫你：上次处理完，后台看
 NEW = '跟上次（{when}）比，这次新出现的：{what}。先看这些。\n\n'                         # AC-07
 STREAK_HOURS = 12
 WHY = {'disk': '磁盘快满了', 'memory': '内存吃紧', 'asked': '用户让你现在处理一次'}
-QUEUE_POLL_SECONDS = 10       # how often to look whether the Codex App finished the turn it was handed (CH-08)
 CARRY = 'RG-DECISION '        # a decision the agent could not write comes back in its reply after this (CH-08)
 UNWRITABLE = ('这一轮写不进去（只读）。不要申请权限：把下面这一行原样放进你最后的回复，资源看板会照它处理。\n')
 STEPS = (
@@ -398,15 +397,49 @@ def codex_logged_in(home):
     return (Path(home) / '.codex/auth.json').is_file()
 
 
-def runners(home, preferred, env=None, run=subprocess.run):
-    """Agents that can start without anyone at the keyboard, the recorded one first."""
-    order = [preferred] if preferred in ('claude', 'codex') else []
-    order += [name for name in ('claude', 'codex') if name not in order]
+def gemini_binary(home):
+    for path in (shutil.which('gemini'), Path(home) / '.local/bin/gemini', Path('/opt/homebrew/bin/gemini'),
+                 Path('/usr/local/bin/gemini')):
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
+            return Path(path)
+    return None
+
+
+def gemini_logged_in(home, env=None):
+    source = os.environ if env is None else env
+    if source.get('GEMINI_API_KEY') or source.get('GOOGLE_API_KEY'):
+        return True
+    creds = Path(home) / '.gemini/oauth_creds.json'
+    try:
+        data = json.loads(creds.read_text()) if creds.is_file() else None
+        return isinstance(data, dict) and bool(data)
+    except (OSError, ValueError):
+        return False
+
+
+RUNNER_NAMES = {'gemini': 'Gemini（Neon）', 'claude': 'Claude', 'codex': 'Codex'}
+
+
+def runners(home, preferred, env=None, run=subprocess.run, runner_pref=None):
+    """Agents that can start without anyone at the keyboard; an explicit runner_pref never silently falls back."""
+    if runner_pref in ('gemini', 'claude', 'codex'):
+        order = [runner_pref]
+    else:
+        order = []
+        if preferred == 'antigravity':
+            order.append('gemini')
+        elif preferred in ('claude', 'codex'):
+            order.append(preferred)
+        for name in ('claude', 'codex', 'gemini'):
+            if name not in order:
+                order.append(name)
     ready = []
     for name in order:
         if name == 'claude' and claude_binary(home) and claude_logged_in(home, env, run):
             ready.append(name)
         elif name == 'codex' and codex_binary(home) and codex_logged_in(home):
+            ready.append(name)
+        elif name == 'gemini' and gemini_binary(home) and gemini_logged_in(home, env):
             ready.append(name)
     return ready
 
@@ -448,7 +481,7 @@ def conversation_root(home):
     return root
 
 
-def run_claude(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=False):
+def run_claude(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=False, model=None):
     """Claude Code headless, allowed only the emergency commands and reading (AC-04). An emergency gets a session
     of its own; the main agent (`main`) continues its one session (CH-07). The id is chosen up front, so the panel
     can open it in Terminal afterwards (AC-11)."""
@@ -465,6 +498,8 @@ def run_claude(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=
     command = [str(binary), '-p', words, start, session, '--output-format', 'json', '--permission-mode', 'dontAsk',
                '--allowedTools', 'Bash({} emergency:*)'.format(RGS), 'Read', 'Skill', 'Glob', 'Grep',
                *['Bash({}:*)'.format(c) for c in READ_ONLY], '--max-turns', '80']
+    if model:
+        command += ['--model', model]
     process = popen(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
@@ -481,25 +516,15 @@ def run_claude(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=
         return dict(agent='claude', status='error', reply=(out or '')[-2000:])
 
 
-def queue_codex(home, thread, words, env, run=subprocess.run):
-    """`codex queue`: the Codex App, which has the thread open, runs these words as its next turn. False on a Codex
-    without it."""
-    try:
-        done = run([str(codex_binary(home)), 'queue', '--thread', thread, '--message', words], env=env,
-                   capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
-
-
 def said_in(turn):
     return '\n'.join(item.get('text') or '' for item in (turn or {}).get('items') or [] if item.get('type') == 'agentMessage')
 
 
-def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, run=subprocess.run, main=False):
+def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=False, model=None):
     """An emergency gets a Codex thread of its own, archived once its turn is done, so nothing piles up in the
     App (11-10). The main agent (`main`) keeps the one thread the user can open (AC-04, CH-07). Both are sandboxed
-    to the runs' folder (CH-02); once the user has opened the main one, the App owns it until it quits (CH-08)."""
+    to the runs' folder (CH-02). If the desktop owns the main thread, use an archived one-off review with the
+    same background permissions and keep the main thread for the next run."""
     cwd = conversation_root(home)
     process = popen([str(codex_binary(home)), 'app-server'], cwd=str(cwd), env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True)
@@ -546,6 +571,7 @@ def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, run=su
         wait(lambda m: m.get('id') == asked)   # an error here only means it stays in the list
 
     thread = None
+    temporary = not main
     try:
         asked = send('initialize', dict(clientInfo=dict(name='resource-guard', title='资源看板', version='1'),
                                         capabilities=dict(experimentalApi=False)))
@@ -564,20 +590,16 @@ def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, run=su
             resumed = wait(lambda m: m.get('id') == asked)
             if 'error' not in resumed:
                 thread = known['thread']
-            elif 'active writer' in str(resumed['error']) and queue_codex(home, known['thread'], words, env, run=run):
-                thread = known['thread']
-                note_session(folder, agent='codex', thread=thread)
-                while True:   # the App may be busy with the user's own turn first
-                    turn = turn_of(thread, words)
-                    # Read from outside, a turn the App is still running shows as 「interrupted」 with no end time.
-                    if turn and turn.get('completedAt'):
-                        return dict(agent='codex', status='done', thread=thread, turn=turn.get('status'), via='app',
-                                    said=said_in(turn))
-                    if late.wait(QUEUE_POLL_SECONDS):
-                        raise TimeoutError
-        if thread is None:   # an emergency, the main agent's first run, or the user deleted its thread
-            words = (FIRST if main else SUB) + prompt
+            elif 'active writer' in str(resumed['error']):
+                temporary = True
+        if thread is None:
+            if main and temporary:
+                words = '这次用单独一段对话做复盘。以本轮材料里的告急回执、用户决定和经验为准。\n\n' + prompt
+            else:
+                words = (FIRST if main else SUB) + prompt
             params = dict(cwd=str(cwd), approvalPolicy='never', sandbox='workspace-write', ephemeral=False, threadSource='user')
+            if model:
+                params['model'] = model
             asked = send('thread/start', params)
             started = wait(lambda m: m.get('id') == asked)
             if 'error' in started:
@@ -588,17 +610,36 @@ def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, run=su
             if 'error' in started:
                 return dict(agent='codex', status='error', reply=str(started['error'])[:2000])
             thread = started['result']['thread']['id']
-        if main:
+        if not temporary:
             keep_conversation(home, 'codex', thread=thread)
         note_session(folder, agent='codex', thread=thread)
-        send('thread/name/set', dict(threadId=thread, name=TITLE if main else SUB_TITLE.format(time.strftime('%m-%d %H:%M'))))
-        asked = send('turn/start', dict(threadId=thread, input=[dict(type='text', text=words, text_elements=[])]))
-        done = wait(lambda m: m.get('method') == 'turn/completed' and (m.get('params') or {}).get('threadId') == thread)
+        title = TITLE if main else SUB_TITLE.format(time.strftime('%m-%d %H:%M'))
+        if main and temporary:
+            title = '资源看板 · 临时复盘'
+        send('thread/name/set', dict(threadId=thread, name=title))
+
+        def completed(message):
+            return message.get('method') == 'turn/completed' and (message.get('params') or {}).get('threadId') == thread
+
+        turn_params = dict(threadId=thread, input=[dict(type='text', text=words, text_elements=[])])
+        if model:
+            turn_params['model'] = model
+        asked = send('turn/start', turn_params)
+        started = wait(lambda m: m.get('id') == asked or completed(m))
+        if 'error' in started:
+            if temporary:
+                archive(thread)
+            return dict(agent='codex', status='failed', thread=thread, reply=str(started['error'])[:2000])
+        done = started if completed(started) else wait(completed)
+        turn = (done.get('params') or {}).get('turn') or {}
         said = said_in(turn_of(thread, words))
-        if not main:
+        if temporary:
             archive(thread)
-        return dict(agent='codex', status='done', thread=thread, turn=((done.get('params') or {}).get('turn') or {}).get('status'),
-                    said=said)
+        result = dict(agent='codex', status='done' if turn.get('status') == 'completed' else 'failed',
+                      thread=thread, turn=turn.get('status'), said=said)
+        if turn.get('error'):
+            result['reply'] = str(turn['error'].get('message') or turn['error'])[:2000]
+        return result
     except TimeoutError:
         return dict(agent='codex', status='timeout', thread=thread)
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -606,6 +647,65 @@ def run_codex(home, folder, prompt, env, timeout, popen=subprocess.Popen, run=su
     finally:
         watchdog.cancel()
         stop_group(process)
+
+
+def run_gemini(home, folder, prompt, env, timeout, popen=subprocess.Popen, main=False, model=None):
+    """Gemini CLI headless runner (supports Neon / Gemini models and resumable sessions)."""
+    binary = gemini_binary(home)
+    if binary is None:
+        return dict(agent='gemini', status='error', reply='没找到 gemini 命令，请先安装 Gemini CLI')
+    cwd = conversation_root(home)
+    known = conversation(home, 'gemini') if main else None
+    if known and known.get('since') and known.get('session'):
+        session, words, resume = known['session'], prompt + AGAIN, True
+    else:
+        session, words, resume = str(uuid.uuid4()), (FIRST if main else SUB) + prompt, False
+    command = [str(binary), '-p', words, '-o', 'json', '--approval-mode', 'yolo', '--skip-trust']
+    if model:
+        command += ['-m', model]
+    if resume:
+        command += ['-r', session]
+    else:
+        command += ['--session-id', session]
+    if main:
+        keep_conversation(home, 'gemini', session=session, binary=str(binary), cwd=str(cwd))
+    note_session(folder, agent='gemini', session=session, binary=str(binary), cwd=str(cwd), model=model or '')
+    process = popen(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop_group(process)
+        return dict(agent='gemini', status='timeout', session=session)
+    parsed = None
+    for line in reversed((out or '').strip().splitlines()):
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            parsed = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        try:
+            parsed = json.loads(out or '')
+        except ValueError:
+            parsed = None
+    if isinstance(parsed, dict):
+        sid = parsed.get('session_id') or session
+        if main and sid != session:
+            keep_conversation(home, 'gemini', session=sid, binary=str(binary), cwd=str(cwd))
+            note_session(folder, agent='gemini', session=sid, binary=str(binary), cwd=str(cwd), model=model or '')
+        err = parsed.get('error')
+        said = str(parsed.get('response') or parsed.get('result') or '')
+        failed = bool(err) or (process.returncode not in (0, None))
+        err_msg = (err.get('message') if isinstance(err, dict) else str(err)) if err else (said or (out or '')[-500:])
+        return dict(agent='gemini', status='failed' if failed else 'done', session=sid,
+                    reply=(err_msg if failed else said)[:2000], said=said)
+    failed = process.returncode not in (0, None)
+    return dict(agent='gemini', status='failed' if failed else 'done', session=session,
+                reply=(out or '')[-2000:], said=(out or ''))
 
 
 def stop_group(process):
@@ -1533,6 +1633,50 @@ def proposals(home, now=None):
     return [p for p in found if p.get('status') == 'open' and now - p.get('at', 0) < PROPOSAL_DAYS * 86400]
 
 
+def open_proposals(home):
+    """All open proposals regardless of age so they never vanish silently before the user decides."""
+    try:
+        found = json.loads((state_root(home) / PROPOSALS).read_text()).get('items', [])
+    except (OSError, ValueError):
+        found = []
+    return [p for p in found if p.get('status') == 'open']
+
+
+def decide_proposal(home, proposal_id, accept, now=None):
+    """Accept or dismiss a proposal from the panel/CLI, record the decision in memory, and apply any rule change."""
+    now = time.time() if now is None else now
+    path = state_root(home) / PROPOSALS
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {'items': []}
+    except (OSError, ValueError):
+        data = {'items': []}
+    items = data.get('items', [])
+    target = next((p for p in items if p.get('id') == proposal_id and p.get('status') == 'open'), None)
+    if target is None:
+        return dict(status='missing', message='这条建议已处理或不存在。')
+    target['status'] = 'accepted' if accept else 'rejected'
+    target['decided_at'] = now
+    atomic_json(path, dict(items=items))
+    verb = '采纳' if accept else '暂不采纳'
+    agent_plan.remember(home, 'decision', 'proposal', decision='confirmed' if accept else 'ignored',
+                        words='在面板{}建议「{}」'.format(verb, target.get('title', '')),
+                        note='{}方案「{}」：{}'.format(verb, target.get('title', ''), (target.get('plan') or '')[:180]),
+                        source='panel')
+    applied = ''
+    rc = target.get('rule_change')
+    if accept and isinstance(rc, dict) and rc.get('rule') and rc.get('action'):
+        try:
+            agent_plan.set_rule(home, rc['rule'], rc['action'],
+                                why='用户采纳建议：' + target.get('title', ''),
+                                by='user', words='采纳了策略建议「{}」'.format(target.get('title', '')),
+                                params=rc.get('params'))
+            applied = '，已更新对应规则'
+        except (ValueError, KeyError) as err:
+            applied = '（规则未自动变更：{}）'.format(err)
+    return dict(status='ok', proposal=target,
+                message='已{}「{}」{}。'.format(verb, target.get('title', ''), applied))
+
+
 def add_proposals(home, entries, folder, now):
     """A new way of doing things, put to the user loudly: it changes how the disk is used, so the user decides,
     with their agent in a chat (11-10)."""
@@ -1631,6 +1775,8 @@ def notice_words(result, agent_result):
         parts.append('还有 {} 项等你确认，约 {:.0f} GB'.format(len(result['asks']), sum(a['bytes'] for a in result['asks']) / GIB))
     if agent_result.get('status') == 'timeout':
         parts.append('agent 超过 {} 分钟没处理完，已停下'.format(RUN_MINUTES))
+    elif agent_result.get('status') == 'failed':
+        parts.append('agent 这轮执行失败')
     elif agent_result.get('status') == 'error':
         parts.append('agent 没跑起来，点一下交给它')
     body = '；'.join(parts) or (result['summary'] or '这次没找到能安全处理的')
@@ -1690,10 +1836,15 @@ def _run(home, cfg, settings, reason, folder, runner, now=None, popen=subprocess
     if not main and last.get('receipt'):
         prompt = LAST.format(when=time.strftime('%m-%d %H:%M', time.localtime(last['at'])), receipt=last['receipt'],
                              judged=last.get('judged', '')) + prompt
-    launcher = run_claude if runner == 'claude' else run_codex
+    launcher = {'claude': run_claude, 'gemini': run_gemini}.get(runner, run_codex)
     try:
         minutes = REVIEW_MINUTES if reason == 'review' else RUN_MINUTES
-        agent_result = launcher(home, folder, prompt, env, minutes * 60, popen=popen, **({'main': True} if main else {}))
+        kwargs = dict(popen=popen)
+        if main:
+            kwargs['main'] = True
+        if cfg.get('emergency_model'):
+            kwargs['model'] = cfg['emergency_model']
+        agent_result = launcher(home, folder, prompt, env, minutes * 60, **kwargs)
     except Exception as error:   # whatever went wrong starting it, what it already decided is still handled
         agent_result = dict(agent=runner, status='error', reply=str(error) or type(error).__name__)
     carried = carry(folder, agent_result.pop('said', ''))
@@ -1702,7 +1853,7 @@ def _run(home, cfg, settings, reason, folder, runner, now=None, popen=subprocess
     with lock.open('a') as busy:
         fcntl.flock(busy, fcntl.LOCK_EX)   # the dashboard or the tiers may be cleaning: wait for them
         result = applier(home, cfg, settings, folder, now=time.time())
-        if reason in ('disk', 'asked') and not result['asks']:
+        if agent_result.get('status') == 'done' and reason in ('disk', 'asked') and not result['asks']:
             result['asks'] = [dict(id=a['id'], title=a['title'], bytes=a['bytes'])
                               for a in maybe_asks(home, folder, settings, time.time())]
     result['receipt'] = receipt(decisions(folder), carried, result)
@@ -1711,28 +1862,38 @@ def _run(home, cfg, settings, reason, folder, runner, now=None, popen=subprocess
     result['judged'] = judger(home, reason, settings)
     atomic_json(folder / RESULT, dict(at=time.time(), reason=reason, agent=agent_result, streak=streak, **result))
     title = 'agent 处理了告急' if agent_result.get('status') == 'done' else '告急处理没做完'
-    if result['judged']['tight'] and streak >= 2:
+    if agent_result.get('status') == 'done' and result['judged']['tight'] and streak >= 2:
         title = 'agent 处理了 {} 次还没缓过来'.format(streak)   # AC-05: the user hears it
     short = settings.warning_free_gib * GIB - shutil.disk_usage(str(settings.volume)).free
-    if reason in ('disk', 'asked') and short > 0:
+    if agent_result.get('status') == 'done' and reason in ('disk', 'asked') and short > 0:
         # Still short of the user's target: what the agent worked out is put to them, loudly (11-10).
         title = ('离目标还差 {:.0f} GB：agent 出了方案，等你看' if result['asks'] or result['need'] or result.get('proposed') else
                  '离目标还差 {:.0f} GB：agent 这次没找到能腾的').format(short / GIB)
     brief = notice_words(result, agent_result)
+    if agent_result.get('status') in ('error', 'failed'):
+        err_snip = (agent_result.get('reply') or '').strip().splitlines()[0][:100] if agent_result.get('reply') else ''
+        extra = '（{}：{}；可在「帮你管着 › 高级」切换 agent 或模型）'.format(
+            RUNNER_NAMES.get(runner, runner), err_snip or '执行异常')
+        brief = (brief + extra)[:300]
     # AC-11: with a conversation to open, the notice opens it (and offers 「去确认」 when something waits).
     talk = (folder / SESSION).is_file()
     tab = ('emergency-ask' if result['asks'] else 'emergency') if talk else ('pending' if result['asks'] else 'cover')
     agent_plan.notice(home, title, brief, tab=tab)
-    if agent_result.get('status') == 'error':
+    if agent_result.get('status') in ('error', 'failed'):
+        handoff_reason = 'agent 这轮执行失败' if agent_result['status'] == 'failed' else 'agent 没能自己启动'
         atomic_json(state_root(home) / 'agent-request.json',
                     dict(at=time.time(), title={'disk': '磁盘快满了', 'memory': '内存吃紧'}.get(reason, '资源看板告急处理'),
-                         reason='agent 没能自己启动', prompt=space_plan.AGENT_PROMPT))
+                         reason=handoff_reason, prompt=space_plan.AGENT_PROMPT))
     state = load_state(home)
     if agent_result.get('status') == 'error':
         undo_fired(state)
     state.pop('run', None)
+    fail_count = 0 if agent_result.get('status') == 'done' else int(state.get('consecutive_failures', 0)) + 1
+    state['consecutive_failures'] = fail_count
     state['last'] = dict(at=time.time(), reason=reason, folder=str(folder), agent=agent_result.get('status'),
-                         runner=runner, summary=result['summary'], brief=brief, asks=len(result['asks']), talk=talk,
+                         runner=runner, model=cfg.get('emergency_model') or '',
+                         error=(agent_result.get('reply') or '')[:300] if agent_result.get('status') != 'done' else '',
+                         summary=result['summary'], brief=brief, asks=len(result['asks']), talk=talk,
                          receipt=result['receipt']['words'], judged=result['judged']['words'], tight=result['judged']['tight'],
                          streak=streak, cause=result['cause'], need=result['need'],
                          handed=result['receipt']['handed'] + result['receipt']['learned'])
@@ -1764,7 +1925,8 @@ def _after_daily(home, folder, reason, agent_result, result, words=''):
         body = result['summary'] or ('主 agent 没答完：' + str(agent_result.get('status')))
         if result['need']:
             body = '要你做：' + result['need'] + '。' + body
-        agent_plan.notice(home, '主 agent 回答了你的问题', body[:300], tab='emergency')
+        title = '主 agent 回答了你的问题' if agent_result.get('status') == 'done' else '主 agent 没答完'
+        agent_plan.notice(home, title, body[:300], tab='emergency')
     elif result['need']:
         agent_plan.notice(home, '资源看板的主 agent 看了这一天', ('要你做：' + result['need'] + '。' + result['summary'])[:300])
     state = load_state(home)
@@ -1894,7 +2056,7 @@ def tick(home, cfg, settings, now=None, asked=False, run=subprocess.run, env=Non
         state['daily_fired'] = now
     elif reason != 'review':
         mark_fired(state, reason, free, critical, now)
-    ready = runners(home, cfg['agent_app'], env, run)
+    ready = runners(home, cfg['agent_app'], env, run, runner_pref=cfg.get('emergency_runner'))
     if not ready and reason in ('daily', 'review'):
         save_state(home, state)   # nobody to look: tried again tomorrow, or the user hears there is no agent
         return None if reason == 'daily' else dict(reason=reason, agent=None)
@@ -1934,19 +2096,27 @@ def tick(home, cfg, settings, now=None, asked=False, run=subprocess.run, env=Non
 
 def can_start(home, cfg, env=None, run=subprocess.run):
     """Whether a disk drop will bring the agent by itself, so the 「交给 agent」 notice is not needed."""
-    return cfg.get('emergency_agent', True) and bool(runners(home, cfg['agent_app'], env, run))
+    return cfg.get('emergency_agent', True) and bool(runners(home, cfg['agent_app'], env, run, runner_pref=cfg.get('emergency_runner')))
 
 
 def readiness(home, cfg, env=None, run=subprocess.run):
     """Whether this Mac's agent can start by itself, and if not, the one thing missing (AC-12)."""
-    ready = runners(home, cfg['agent_app'], env, run)
+    ready = runners(home, cfg['agent_app'], env, run, runner_pref=cfg.get('emergency_runner'))
     if ready:
-        return dict(ready=True, agent=ready[0], missing=None, words='告急时 {} 会自己来'.format({'claude': 'Claude', 'codex': 'Codex'}[ready[0]]))
+        label = RUNNER_NAMES.get(ready[0], ready[0])
+        model = cfg.get('emergency_model')
+        suffix = '（{}）'.format(model) if model else ''
+        return dict(ready=True, agent=ready[0], model=model, missing=None,
+                    words='告急时 {}{} 会自己来'.format(label, suffix))
+    if cfg.get('emergency_runner') == 'gemini' and gemini_binary(home):
+        return dict(ready=False, agent='gemini', missing='gemini-login', words='还差一步：在终端运行 gemini 登录一次')
     if claude_binary(home):
         return dict(ready=False, agent='claude', missing='claude-login', words='还差一步：登录一次 Claude Code（`emergency login`）')
     if codex_binary(home):
         return dict(ready=False, agent='codex', missing='codex-login', words='还差一步：在 Codex 里登录一次')
-    return dict(ready=False, agent=None, missing='agent', words='这台 Mac 上没找到 Claude 桌面 App 或 Codex')
+    if gemini_binary(home):
+        return dict(ready=False, agent='gemini', missing='gemini-login', words='还差一步：在终端运行 gemini 登录一次')
+    return dict(ready=False, agent=None, missing='agent', words='这台 Mac 上没找到 Gemini CLI、Claude 或 Codex')
 
 
 def command_file(path, lines):
@@ -1979,6 +2149,14 @@ def open_session(home, now=None, run=subprocess.run):
     if session['agent'] == 'codex':
         run(['/usr/bin/open', 'codex://threads/' + session['thread']], capture_output=True, timeout=30)
         return dict(status='ok', agent='codex', message='已在 Codex 里打开这次的对话')
+    if session['agent'] == 'gemini':
+        if current:
+            return dict(status='busy', agent='gemini', message='Gemini 正在后台处理，处理完再点就能在终端里接着聊')
+        script = command_file(Path(folder) / 'continue-gemini.command',
+                              ['cd {} || exit 1'.format(shlex.quote(session['cwd'])),
+                               'exec {} --resume {}'.format(shlex.quote(session['binary']), shlex.quote(session['session']))])
+        run(['/usr/bin/open', '-a', 'Terminal', str(script)], capture_output=True, timeout=30)
+        return dict(status='ok', agent='gemini', message='已在终端里接着这次的 Gemini 对话')
     if current:
         return dict(status='busy', agent='claude', message='Claude 正在后台处理，处理完再点就能在终端里接着聊')
     script = command_file(Path(folder) / 'continue.command',
@@ -1989,7 +2167,19 @@ def open_session(home, now=None, run=subprocess.run):
 
 
 def login(home, run=subprocess.run):
-    """AC-12: one sign-in to Claude Code in Terminal (the browser does the rest), so emergencies need nobody."""
+    """AC-12: one sign-in in Terminal (the browser does the rest), so emergencies need nobody."""
+    import tiers_config
+    cfg = tiers_config.load(home)
+    if cfg.get('emergency_runner') == 'gemini' or (cfg.get('agent_app') == 'antigravity' and not cfg.get('emergency_runner')):
+        binary = gemini_binary(home)
+        if binary is None:
+            return dict(status='missing', message='没找到 gemini 命令：先安装 Gemini CLI（brew install gemini-cli）后再试')
+        state_root(home).mkdir(parents=True, exist_ok=True)
+        script = command_file(state_root(home) / 'gemini-login.command',
+                              ['echo "登录一次 Gemini CLI，资源看板告急时就能自己叫它来。浏览器里授权完，输入 /quit 退出即可。"',
+                               'exec {}'.format(shlex.quote(str(binary)))])
+        run(['/usr/bin/open', '-a', 'Terminal', str(script)], capture_output=True, timeout=30)
+        return dict(status='ok', message='已打开终端：在浏览器里完成 Gemini CLI 授权即可')
     binary = claude_binary(home)
     if binary is None:
         return dict(status='missing', message='没找到 Claude Code：装好 Claude 桌面 App 后再试')

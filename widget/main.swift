@@ -54,7 +54,7 @@ struct EmergencyLine: Equatable {
 /// What the cover says about the agent that handled an emergency, from the background's emergency.json:
 /// a run started within 35 minutes is going on; a finished one with a conversation shows for a day.
 func emergencyLine(_ state: [String: Any], now: Double = Date().timeIntervalSince1970) -> EmergencyLine? {
-    let name: (Any?) -> String = { ["claude": "Claude", "codex": "Codex"][$0 as? String ?? ""] ?? "agent" }
+    let name: (Any?) -> String = { ["gemini": "Gemini", "antigravity": "Antigravity", "claude": "Claude", "codex": "Codex"][$0 as? String ?? ""] ?? "agent" }
     if let run = state["run"] as? [String: Any], let started = (run["started"] as? NSNumber)?.doubleValue, now - started < 35 * 60 {
         return EmergencyLine(running: true, agent: name(run["agent"]), at: started, brief: "", asks: 0)
     }
@@ -496,7 +496,7 @@ func renderCover(_ tab: String, to out: String) throws {
     }
     // RENDER_EMERGENCY=running:codex, done:codex:<what it did>:<asks> or tight:… (done, still tight) pins the agent line.
     if let parts = env["RENDER_EMERGENCY"]?.split(separator: ":", maxSplits: 3).map(String.init), parts.count >= 2 {
-        let name = ["claude": "Claude", "codex": "Codex"][parts[1]] ?? "agent"
+        let name = ["gemini": "Gemini", "antigravity": "Antigravity", "claude": "Claude", "codex": "Codex"][parts[1]] ?? "agent"
         model.snapshot.emergency = EmergencyLine(running: parts[0] == "running", agent: name, at: Date().timeIntervalSince1970 - 1200,
                                                  brief: parts.count > 2 ? parts[2] : "", asks: parts.count > 3 ? Int(parts[3]) ?? 0 : 0,
                                                  tight: parts[0] == "tight")

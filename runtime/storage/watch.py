@@ -525,12 +525,44 @@ def emergency_after(home, now):
         return E.tick(home, cfg, settings, now)
 
 
+def _dev_memory_latest(home, now):
+    """Read dev-memory 2.1.0 latest.json as fallback when proactive-watch has no fresh samples."""
+    path = Path(home) / '.local/state/dev-memory/latest.json'
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    at = data.get('at') or (data.get('sample') or {}).get('at')
+    if not isinstance(at, (int, float)) or now - at > 600:
+        return None
+    return data
+
+
 def status(home, now=None):
     now = time.time() if now is None else now
     state = load(home)
-    last = (state.get('samples') or [{}])[-1]
-    return dict(on=tiers_config.load(home).get('proactive_watch', True), tight=squeeze(state.get('samples', []), now),
-                early=soon(state.get('samples', []), now), used_share=last.get('used_share'),
+    samples = state.get('samples') or []
+    last = samples[-1] if samples else {}
+    who_lines = (state.get('who') or {}).get('lines', [])[:8]
+    source = 'watch'
+    if not last or now - last.get('at', 0) > 600:
+        dm = _dev_memory_latest(home, now)
+        if dm and isinstance(dm.get('sample'), dict):
+            s = dm['sample']
+            source = 'dev-memory'
+            swap_gib = round(s['swap_used_bytes'] / GIB, 2) if isinstance(s.get('swap_used_bytes'), (int, float)) else None
+            used_val = None
+            if isinstance(s.get('memory_bytes'), (int, float)) and s['memory_bytes'] > 0:
+                held = (s.get('compressed_bytes') or 0) + (s.get('wired_bytes') or 0)
+                if held > 0:
+                    used_val = round(min(1.0, held / s['memory_bytes']), 3)
+            last = dict(at=s.get('at', dm.get('at', now)), pressure=s.get('pressure'), swap_used=swap_gib, used_share=used_val)
+            if not who_lines:
+                who_lines = ['{}（{}，{}）'.format(p.get('name', '?'), p.get('mem', '?'), p.get('policy', '保留'))
+                             for p in (dm.get('top_memory') or [])[:8]]
+    return dict(on=tiers_config.load(home).get('proactive_watch', True), tight=squeeze(samples, now),
+                early=soon(samples, now), used_share=last.get('used_share'),
                 pressure={1: '正常', 2: '警告', 4: '严重'}.get(last.get('pressure'), '未知'), swap_gib=last.get('swap_used'),
+                source=source,
                 queued=[dict(name=p['name'], gib=p['gib'], minutes=round((now - p['since']) / 60)) for p in state.get('paused', [])],
-                acted=state.get('acted', [])[-5:], who=(state.get('who') or {}).get('lines', [])[:8])
+                acted=state.get('acted', [])[-5:], who=who_lines)

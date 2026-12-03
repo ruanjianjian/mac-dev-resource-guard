@@ -52,6 +52,11 @@ final class CoverStore: ObservableObject {
     @Published var memory: BackendReply?
     /// 「帮你管着」 (plan-page): the plan's state, what was changed and by whom, the rest at their defaults.
     @Published var rules: BackendReply?
+    /// Agent app, background runner and model settings.
+    @Published var agentInfo: BackendReply?
+    /// When the user has not chosen an agent App yet and multiple exist, ask before opening.
+    @Published var pendingAgentChoices: [ResourceRow] = []
+    @Published var pendingHandoffPrompt = ""
     @Published var working = ""
     @Published var message = ""
     /// The confirmed items that were not deleted, each with its reason; shown until the next action.
@@ -72,8 +77,10 @@ final class CoverStore: ObservableObject {
             let plan = try? DashboardActions.call("plan-preview")
             let memory = try? DashboardActions.call("memory-page")
             let rules = try? DashboardActions.call("rules-preview")
+            let agentInfo = try? DashboardActions.call("agent-settings")
             DispatchQueue.main.async {
                 if let rules, rules.status == "ok" { self.rules = rules }
+                if let agentInfo, agentInfo.status == "ok" { self.agentInfo = agentInfo }
                 if let checkup, checkup.status == "ok" { self.checkup = checkup }
                 if let pending, pending.status == "ok" { self.pending = pending }
                 if let plan, plan.status == "ok" { self.plan = plan }
@@ -95,7 +102,8 @@ final class CoverStore: ObservableObject {
                 self.message = reply?.message ?? "没连上后台，请稍后再试。"
                 if action.hasPrefix("checkup"), let reply, reply.status == "ok" { self.checkup = reply }
                 if action == "plan-target", let reply, reply.status == "ok" { self.plan = reply; self.message = "" }
-                if action == "rules-lock", let reply, reply.status == "ok" { self.rules = reply }
+                if action == "rules-lock" || action == "rules-decide", let reply, reply.status == "ok" { self.rules = reply }
+                if action == "agent-set", let reply, reply.status == "ok" { self.agentInfo = reply }
                 self.refresh()
                 (NSApp.delegate as? AppDelegate)?.model.refresh()
             }
@@ -204,20 +212,41 @@ final class CoverStore: ObservableObject {
             let reply = try? DashboardActions.call("plan-handoff")
             DispatchQueue.main.async {
                 guard let reply else { self.message = "没连上后台，请稍后再试。"; return }
-                let app = reply.rows?.first.flatMap { $0.eligible ? $0 : nil }
-                if let app, let link = app.command.flatMap(URL.init(string:)), NSWorkspace.shared.open(link) {
-                    self.message = "已在 \(app.title) 里填好要说的话，按回车发送。"
+                if reply.status == "choose", let choices = reply.rows, !choices.isEmpty {
+                    self.pendingHandoffPrompt = reply.message
+                    self.pendingAgentChoices = choices
                     return
                 }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(reply.message, forType: .string)
-                if let app {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: app.detail))
-                    self.message = "要说的话已复制，在 \(app.title) 里粘贴发送即可。"
-                } else {
-                    self.message = "要说的话已复制，粘到你的 agent 对话里发送即可。"
-                }
+                self.openAgentApp(reply.rows?.first.flatMap { $0.eligible ? $0 : nil }, prompt: reply.message)
             }
+        }
+    }
+
+    func chooseAgentAndHandOff(_ choice: ResourceRow) {
+        let prompt = pendingHandoffPrompt
+        pendingAgentChoices = []
+        pendingHandoffPrompt = ""
+        DispatchQueue.global(qos: .utility).async {
+            let saved = try? DashboardActions.call("agent-set", ids: ["app=" + choice.id])
+            DispatchQueue.main.async {
+                if let saved, saved.status == "ok" { self.agentInfo = saved }
+                self.openAgentApp(choice, prompt: prompt)
+            }
+        }
+    }
+
+    private func openAgentApp(_ app: ResourceRow?, prompt: String) {
+        if let app, let link = app.command.flatMap(URL.init(string:)), NSWorkspace.shared.open(link) {
+            self.message = "已在 \(app.title) 里填好要说的话，按回车发送。"
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        if let app {
+            NSWorkspace.shared.open(URL(fileURLWithPath: app.detail))
+            self.message = "要说的话已复制，在 \(app.title) 里粘贴发送即可。"
+        } else {
+            self.message = "要说的话已复制，粘到你的 agent 对话里发送即可。"
         }
     }
 }
@@ -239,6 +268,19 @@ struct CoverPanel: View {
             }
         }
         .frame(width: 300, height: 340)
+        .confirmationDialog(
+            "选一个处理问题的 agent",
+            isPresented: Binding(get: { !store.pendingAgentChoices.isEmpty },
+                                 set: { if !$0 { store.pendingAgentChoices = [] } }),
+            titleVisibility: .visible
+        ) {
+            ForEach(store.pendingAgentChoices) { choice in
+                Button(choice.title) { store.chooseAgentAndHandOff(choice) }
+            }
+            Button("取消", role: .cancel) { store.pendingAgentChoices = [] }
+        } message: {
+            Text("选好后会记住，之后随时可在「帮你管着 › 高级」里修改。")
+        }
     }
 }
 
@@ -801,32 +843,88 @@ private struct SwitchesPage: View {
         }
     }
 
+    private func agentRow(_ id: String) -> ResourceRow? {
+        store.agentInfo?.rows?.first { $0.id == id }
+    }
+    private func agentChoices(_ category: String) -> [ResourceRow] {
+        store.agentInfo?.rows?.filter { $0.category == category } ?? []
+    }
+    private var modelPresets: [(label: String, value: String)] {
+        let runner = agentRow("current:runner")?.detail ?? ""
+        if runner == "gemini" {
+            return [("自动（auto）", "auto"), ("Gemini 2.5 Pro", "gemini-2.5-pro"),
+                    ("Gemini 3.5 Flash", "gemini-3.5-flash"), ("Gemini 3.1 Flash Lite", "gemini-3.1-flash-lite"),
+                    ("跟随 CLI 默认", "default")]
+        }
+        return [("跟随 CLI 默认", "default"), ("自动（auto）", "auto"), ("Gemini 2.5 Pro", "gemini-2.5-pro")]
+    }
+
     var body: some View {
         // The switches the person can still flip by hand (plan-page AC-04); the plan itself is the page before.
         Page(model: model, store: store, title: "高级", back: .switches) {
-            VStack(spacing: 0) {
-                // The one number the user sets (space-target-plan AC-01).
-                if let gb = store.targetGB {
-                    SettingRow(title: "空间目标", detail: "内置盘至少留这么多") {
-                        HStack(spacing: 6) {
-                            StepButton(symbol: "minus", label: "目标减 10 GB") { setTarget(max(10, gb - 10)) }
-                            Text("\(Int(gb)) GB").font(.system(size: 12)).foregroundColor(Ink.navy).monospacedDigit()
-                            StepButton(symbol: "plus", label: "目标加 10 GB") { setTarget(gb + 10) }
-                        }.disabled(!store.working.isEmpty)
+            ScrollView {
+                VStack(spacing: 0) {
+                    // The one number the user sets (space-target-plan AC-01).
+                    if let gb = store.targetGB {
+                        SettingRow(title: "空间目标", detail: "内置盘至少留这么多") {
+                            HStack(spacing: 6) {
+                                StepButton(symbol: "minus", label: "目标减 10 GB") { setTarget(max(10, gb - 10)) }
+                                Text("\(Int(gb)) GB").font(.system(size: 12)).foregroundColor(Ink.navy).monospacedDigit()
+                                StepButton(symbol: "plus", label: "目标加 10 GB") { setTarget(gb + 10) }
+                            }.disabled(!store.working.isEmpty)
+                        }
                     }
-                }
-                ForEach(["caches", "clean", "external", "update"], id: \.self) { id in
-                    let row = store.suggestion(id)
-                    let on = row?.outcome == "已开启"
-                    SettingRow(title: title(id), detail: row?.detail ?? "") {
-                        Switch(on: on, label: title(id)) { flip(id, on: on) }
-                            .disabled(row == nil || (row?.eligible == false && !on) || !store.working.isEmpty)
+                    // Explicit agent & model controls (no silent default to Claude).
+                    let curApp = agentRow("current:app")
+                    SettingRow(title: "前台对话", detail: curApp?.reason ?? "点「交给 agent」时打开") {
+                        Menu(curApp?.title ?? "未选择") {
+                            ForEach(agentChoices("前台应用")) { item in
+                                let key = item.id.replacingOccurrences(of: "app:", with: "")
+                                Button(item.title) { store.perform("agent-set", ids: ["app=" + key], doing: "正在保存…") }
+                            }
+                            Divider()
+                            Button("每次询问") { store.perform("agent-set", ids: ["app=none"], doing: "正在保存…") }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize()
+                        .font(.system(size: 11)).foregroundColor(Ink.navy).disabled(!store.working.isEmpty)
+                    }
+                    let curRunner = agentRow("current:runner")
+                    SettingRow(title: "后台处理", detail: curRunner?.reason ?? "告急与复盘时自动执行") {
+                        Menu(curRunner?.title ?? "自动跟随") {
+                            ForEach(agentChoices("后台执行")) { item in
+                                let key = item.id.replacingOccurrences(of: "runner:", with: "")
+                                Button(item.title + (item.eligible ? "" : "（未安装）")) {
+                                    store.perform("agent-set", ids: ["runner=" + key], doing: "正在保存…")
+                                }.disabled(!item.eligible)
+                            }
+                            Divider()
+                            Button("跟随前台") { store.perform("agent-set", ids: ["runner=auto"], doing: "正在保存…") }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize()
+                        .font(.system(size: 11)).foregroundColor(Ink.navy).disabled(!store.working.isEmpty)
+                    }
+                    let curModel = agentRow("current:model")
+                    SettingRow(title: "后台模型", detail: curModel?.reason ?? "独立指定，不受全局配置影响") {
+                        Menu(curModel?.title ?? "默认模型") {
+                            ForEach(modelPresets, id: \.value) { item in
+                                Button(item.label) { store.perform("agent-set", ids: ["model=" + item.value], doing: "正在保存…") }
+                            }
+                        }
+                        .menuStyle(.borderlessButton).fixedSize()
+                        .font(.system(size: 11)).foregroundColor(Ink.navy).disabled(!store.working.isEmpty)
+                    }
+                    ForEach(["caches", "clean", "external", "update"], id: \.self) { id in
+                        let row = store.suggestion(id)
+                        let on = row?.outcome == "已开启"
+                        SettingRow(title: title(id), detail: row?.detail ?? "") {
+                            Switch(on: on, label: title(id)) { flip(id, on: on) }
+                                .disabled(row == nil || (row?.eligible == false && !on) || !store.working.isEmpty)
+                        }
                     }
                 }
             }
-            Spacer()
             if let last = store.rows("最近").first {
-                Text(last.title).font(.system(size: 11)).foregroundColor(Ink.muted)
+                Text(last.title).font(.system(size: 11)).foregroundColor(Ink.muted).padding(.top, 4)
             }
         }
         .alert("还原构建缓存设置？", isPresented: $confirmingRestore) {
@@ -847,6 +945,7 @@ private struct RulesPage: View {
 
     var body: some View {
         let rows = store.rules?.rows ?? []
+        let proposals = rows.filter { $0.category == "策略建议" }
         let changed = rows.filter { $0.category == "改过的" }
         let defaults = rows.filter { $0.category == "默认" }
         Page(model: model, store: store, title: "帮你管着") {
@@ -862,6 +961,28 @@ private struct RulesPage: View {
             }
             ScrollView {
                 VStack(spacing: 0) {
+                    if !proposals.isEmpty {
+                        SectionTitle(text: "学习到的策略建议（\(proposals.count)）")
+                        ForEach(proposals) { row in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.title).font(.system(size: 12, weight: .medium)).foregroundColor(Ink.text).lineLimit(2)
+                                if !row.detail.isEmpty {
+                                    Text(row.detail).font(.system(size: 10.5)).foregroundColor(Ink.muted).lineLimit(3)
+                                }
+                                HStack(spacing: 12) {
+                                    Button("采纳") {
+                                        store.perform("rules-decide", ids: [row.id], doing: "正在采纳…", path: "accept")
+                                    }.buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundColor(Ink.navy)
+                                    Button("暂不") {
+                                        store.perform("rules-decide", ids: [row.id], doing: "正在记录…", path: "reject")
+                                    }.buttonStyle(.plain).font(.system(size: 11)).foregroundColor(Ink.muted)
+                                    Spacer()
+                                }.disabled(!store.working.isEmpty)
+                            }
+                            .padding(.vertical, 7)
+                            .overlay(Rectangle().fill(Ink.rule).frame(height: 0.5), alignment: .bottom)
+                        }
+                    }
                     ForEach(changed) { row in RuleLine(row: row) { lock(row) } }
                     if !defaults.isEmpty {
                         Button { withAnimation(Motion.reduced ? nil : .easeOut(duration: 0.2)) { showDefaults.toggle() } } label: {

@@ -698,8 +698,10 @@ def execute(home, cfg, settings, ids, simctl, activity=None, now=None, trash_emp
             results.append(dict(id=key, title=item['title'], outcome='已完成', reason=item['reason'], bytes=item['bytes']))
             remember_choice(home, item, 'confirmed', source)
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-            item.update(state='failed', result=str(error), updated=time.time())
-            results.append(dict(id=key, title=item['title'], outcome='失败', reason=str(error)))
+            reason_text = _friendly_error(item['kind'], error)
+            item.update(state='failed', result=reason_text, updated=time.time())
+            results.append(dict(id=key, title=item['title'], outcome='失败', reason=reason_text))
+            _note_failure(home, key, item, reason_text, source)
         save(home, PENDING, pending)
     pending['items'] = [i for i in pending['items'] if i['state'] != 'done' and i['id'] not in gone]
     save(home, PENDING, pending)
@@ -720,6 +722,33 @@ def ignore(home, ids):
             remember_choice(home, item, 'ignored')
     save(home, PENDING, pending)
     return pending
+
+
+def _friendly_error(kind, error):
+    """Turn cryptic tool errors (like CoreSimulator NSCocoaErrorDomain) into clear Chinese with next steps."""
+    raw = str(error).strip() or type(error).__name__
+    if kind == 'simulator-delete' and ('NSCocoaErrorDomain' in raw or 'CoreSimulator' in raw or 'Unable to delete' in raw):
+        return '模拟器删不掉（CoreSimulator 异常，可能目录被占或镜像损坏；可在 Xcode 设备列表移除或右键「不再提醒」）：' + raw[:160]
+    return raw
+
+
+def _note_failure(home, key, item, reason_text, source='confirm'):
+    """Record repeated deletion failures in ask-state and memory so the learning loop can adapt."""
+    try:
+        state = load(home, ASK_STATE, {})
+        fails = state.setdefault('failed_attempts', {})
+        rec = fails.get(key) or {'count': 0}
+        rec['count'] = int(rec.get('count', 0)) + 1
+        rec['last_at'] = time.time()
+        rec['last_error'] = reason_text[:240]
+        rec['kind'] = item.get('kind')
+        rec['title'] = item.get('title')
+        fails[key] = rec
+        save(home, ASK_STATE, state)
+        agent_plan.remember(home, 'decision', item['kind'], decision='failed', path=key.split(':', 1)[1],
+                            source=source, note='删除「{}」失败（第 {} 次）：{}'.format(item['title'], rec['count'], reason_text[:180]))
+    except (OSError, ValueError):
+        pass
 
 
 def remember_choice(home, item, decision, source='confirm'):
