@@ -205,7 +205,7 @@ def users(table, pids):
     return found
 
 
-def sim_owner(table, udid, managed=()):
+def sim_owner(table, udid, managed=(), leased=None):
     """Who uses a simulator (AC-06): the owner of what is connected to it, an agent first; the Simulator App when
     only it shows the device; nobody when nothing is connected, or only what nobody owns any more."""
     found, links = [], connected(table, udid)
@@ -218,6 +218,9 @@ def sim_owner(table, udid, managed=()):
             found.append(dict(who, via='uses', user=pid))
     if found:
         return min(found, key=lambda w: OWNER_ORDER.index(w['kind']))
+    if leased and udid in leased:
+        name = leased.get(udid) if isinstance(leased, dict) else None
+        return dict(kind='lease', name=name or '设备租约', via='lease')
     if any(bundle(row['command']) == 'Simulator' for row in table.values()):
         return dict(kind='app', name='Simulator', via='shows')
     left = sorted({tool(table[p]['command']) for p in links if not table[p]['command'].startswith(('sh ', '/bin/sh ', 'zsh ', '/bin/zsh '))})
@@ -373,6 +376,8 @@ def fact(who, row, agents, now):
         return '{} {} · {}{}'.format(who['name'], verb, span(quiet), '前还在动' if quiet < 3600 else '没动')
     if who['kind'] in ('editor', 'terminal', 'app'):
         return '{} {}'.format(who['name'], '在用' if who.get('via') == 'uses' else '开着')
+    if who['kind'] == 'lease':
+        return '已被 {} 占用（保留）'.format(who.get('name') or '设备租约')
     if who['kind'] == 'service':
         return '后台服务'
     if who['kind'] == 'gone':
@@ -464,7 +469,7 @@ def link_state(link, now):
     return 'linked' if clients else 'quiet' if now - since >= QUIET_SHOWN else None
 
 
-def describe(table, pids, where, agents, managed, now, sizes=None, hot=None, home=None, links=None):
+def describe(table, pids, where, agents, managed, now, sizes=None, hot=None, home=None, links=None, leased=None):
     """One line per process (AC-01): tool, project, owner, how long, what it holds, how busy. `links`: {pid:
     (clients, quiet since)} for the servers among them."""
     hot, links = hot or {}, links or {}
@@ -475,7 +480,7 @@ def describe(table, pids, where, agents, managed, now, sizes=None, hot=None, hom
             continue
         udid = device(table, pid)
         if udid:   # one of a simulator's own processes: the simulator is the tool, whoever is connected its owner
-            who = sim_owner(table, udid, managed)
+            who = sim_owner(table, udid, managed, leased=leased)
             name = 'iOS 模拟器 · ' + device_name(udid, home)
             place = project(where.get(who.get('user'), (None, False))[0], home)
             # How long it has been up is the device's, not this process's: a helper it started a minute ago said

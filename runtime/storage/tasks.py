@@ -1,5 +1,6 @@
 """Task directories under the configured roots: idleness, git state, rebuildable outputs (design C2)."""
 import dataclasses
+import errno
 import json
 import os
 from pathlib import Path
@@ -290,4 +291,11 @@ def remove_tree(path):
     path = Path(path)
     trash = path.with_name('.guard-removing-{}-{}'.format(path.name, time.time_ns()))
     os.rename(path, trash)
-    shutil.rmtree(trash)
+    for attempt in range(5):
+        try:
+            shutil.rmtree(trash)
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY or attempt == 4:
+                raise
+            time.sleep(0.05)

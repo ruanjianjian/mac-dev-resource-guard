@@ -381,8 +381,12 @@ def emergency_command(home, a):
         folder = emergency.run_folder()
         if what == 'show':
             return emergency.show(folder, home)
+        extra = {}
+        if what == 'propose':
+            extra = dict(rule=a.rule, rule_action=a.rule_action or a.decision or '', params=_parse_params(a))
         return emergency.decide(folder, what, target, why=a.why, note=a.decision if what in ('rule', 'env') else a.note,
-                                summary=a.summary, cause=a.cause, need=a.need, when=a.when, then=a.then, replaces=a.replaces)
+                                summary=a.summary, cause=a.cause, need=a.need, when=a.when, then=a.then, replaces=a.replaces,
+                                **extra)
     if what == 'status':
         state = emergency.load_state(home)
         cfg = tiers_config.load(home)
@@ -694,6 +698,17 @@ def change_setting(home, name, value, by='agent', why='', evidence=()):
     return dict(setting=name, before=before[name], after=setting_now(home, name), by=by)
 
 
+def _parse_params(a, include_stream=False):
+    params = {'stream_hours': a.stream_hours} if include_stream and a.stream_hours else {}
+    for pair in a.param or []:   # --param quiet_hours=2 (11-10: the rules' numbers, not only stream_hours)
+        name, _, value = pair.partition('=')
+        try:
+            params[name.strip()] = float(value)
+        except ValueError:
+            raise ValueError('--param 要写成 名字=数字，比如 quiet_hours=2')
+    return params or None
+
+
 def plan_command(home, a):
     """`memory`, `rules`, `rule`, `keep`, `setting`: the plan and memory as agent capabilities (agent-plan epic)."""
     evidence = [e.strip() for e in a.evidence.split(',') if e.strip()]
@@ -725,14 +740,7 @@ def plan_command(home, a):
     if a.action == 'rule':
         if target in ('lock', 'unlock'):
             return agent_plan.set_lock(home, a.value or '', target == 'lock', words=a.words, by=a.by)
-        params = {'stream_hours': a.stream_hours} if a.stream_hours else {}
-        for pair in a.param or []:   # --param quiet_hours=2 (11-10: the rules' numbers, not only stream_hours)
-            name, _, value = pair.partition('=')
-            try:
-                params[name.strip()] = float(value)
-            except ValueError:
-                raise ValueError('--param 要写成 名字=数字，比如 quiet_hours=2')
-        params = params or None
+        params = _parse_params(a, include_stream=True)
         entry = agent_plan.set_rule(home, a.value or '', target, by=a.by, why=a.why, evidence=evidence, params=params, words=a.words)
         if a.by == 'user':   # the user said it in so many words: one of their decisions
             agent_plan.remember(home, 'decision', a.value, decision='set', words=a.words, source='chat',
@@ -1138,6 +1146,8 @@ def main():
     p.add_argument('--words', default='', help="the user's own words, as they said them")
     p.add_argument('--kind', choices=agent_plan.KINDS); p.add_argument('--about'); p.add_argument('--path')
     p.add_argument('--note', default=''); p.add_argument('--decision'); p.add_argument('--last', type=int)
+    p.add_argument('--rule', default='', help='emergency propose: rule id applied when accepted')
+    p.add_argument('--rule-action', default='', help='emergency propose: rule action applied when accepted')
     p.add_argument('--stream-hours', type=float, help='rule simulator-shutdown: hours after which a screen or log stream no longer counts as use')
     p.add_argument('--param', action='append', help='rule: one of its numbers, name=value (repeatable), e.g. quiet_hours=2')
     p.add_argument('--changed', choices=['yes', 'no'], help='review done: did this review change the plan')

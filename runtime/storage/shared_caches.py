@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 
 import tasks as T
@@ -175,14 +176,69 @@ def note_removed(memory, paths, now=None):
     cache['removed'] = removed
 
 
-def look(home, cfg, keep=(), now=None):
+def flutter_sdk_roots(home, flutter_versions=(), which=None):
+    """Installed Flutter SDK roots referenced by FVM configs, ~/fvm/default, ~/flutter, or PATH."""
+    home = Path(home)
+    candidates = []
+    for root in (home / 'fvm', home / '.fvm'):
+        for ver in flutter_versions:
+            candidates.append(root / 'versions' / ver)
+        candidates.append(root / 'default')
+    candidates.append(home / 'flutter')
+    # Only consult PATH when caller passes `which` explicitly or operates on the real HOME,
+    # keeping isolated temp-HOME tests safe from touching the host's installed Flutter SDK.
+    resolver = which if which is not None else (shutil.which if home.resolve() == Path.home().resolve() else None)
+    if resolver is not None:
+        binary = resolver('flutter')
+        if binary:
+            real_bin = Path(os.path.realpath(binary))
+            if real_bin.parent.name == 'bin':
+                candidates.append(real_bin.parent.parent)
+    seen, roots = set(), []
+    for cand in candidates:
+        try:
+            if not cand.exists() or not cand.is_dir():
+                continue
+            real = os.path.realpath(cand)
+        except OSError:
+            continue
+        if real not in seen and Path(real).is_dir():
+            seen.add(real)
+            roots.append(Path(real))
+    return roots
+
+
+def flutter_tool_locks(home, refs, which=None):
+    """(readable `packages/flutter_tools/pubspec.lock` paths, any_unreadable)."""
+    locks, unreadable = [], False
+    for sdk in flutter_sdk_roots(home, refs.get('flutter', ()), which=which):
+        lock = sdk / 'packages/flutter_tools/pubspec.lock'
+        if not os.path.lexists(str(lock)):
+            continue
+        try:
+            lock.read_text(errors='replace')
+            locks.append(lock)
+        except OSError:
+            unreadable = True
+    return locks, unreadable
+
+
+def look(home, cfg, keep=(), now=None, which=None):
     """{family: {'paths': [...], 'bytes': n, 'projects': n}} right now."""
     found = projects(cfg)
     if not found:
         return {}
     refs = uses([lock for repo in found for lock in lock_files(repo)])
+    sdk_unreadable = False
+    if refs['pub'] or refs['flutter']:
+        sdk_locks, sdk_unreadable = flutter_tool_locks(home, refs, which=which)
+        if sdk_locks:
+            refs['pub'].update(uses(sdk_locks)['pub'])
+    unused_map = unused(home, refs, keep, now)
+    if sdk_unreadable:
+        unused_map.pop('pub', None)
     return {family: dict(paths=paths, bytes=sum(T.size(p) or 0 for p in paths), projects=len(found))
-            for family, paths in unused(home, refs, keep, now).items()}
+            for family, paths in unused_map.items()}
 
 
 def candidates(home, cfg, activity, now, memory, add, only=None):

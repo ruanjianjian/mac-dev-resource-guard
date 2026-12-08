@@ -559,6 +559,7 @@ private struct StatusTag: View {
     static let colours: [String: (fill: UInt32, ink: UInt32, dot: UInt32)] = [
         "free": (0xDCF4E4, 0x16703C, 0x22A35A), "use": (0xE3EBFF, 0x2747A8, 0x3A63D6),
         "link": (0xEEE5FF, 0x5534B8, 0x7650E0), "auto": (0xFFEED4, 0x9A5600, 0xE08A10),
+        "warn": (0xFDE2DD, 0xA62618, 0xD93829),
         // The plan's actions (plan-page): moved to the drive, cleaned, asked first, listed quietly, left alone.
         "move": (0xE3EBFF, 0x2747A8, 0x3A63D6), "clean": (0xDCF4E4, 0x16703C, 0x22A35A), "ask": (0xFFEED4, 0x9A5600, 0xE08A10),
         "quiet": (0xEEEDE8, 0x5F5E5A, 0x888780), "off": (0xF1EFE8, 0x8A877F, 0xB4B2A9), "keep": (0xF1EFE8, 0x8A877F, 0xB4B2A9)]
