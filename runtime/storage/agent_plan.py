@@ -49,6 +49,8 @@ RULES = {
     'trash-empty': dict(title='废纸篓', actions=('ask', 'quiet', 'off'), default='ask'),
     'device-support-delete': dict(title='旧版本的设备支持文件', actions=('ask', 'quiet', 'off'), default='ask'),
     'archive-delete': dict(title='旧的归档', actions=('ask', 'quiet', 'off'), default='ask'),
+    'xcode-cas-delete': dict(title='旧版本的 Xcode 编译缓存分区', actions=('ask', 'quiet', 'off'), default='ask'),
+    'go-build-clean': dict(title='过大的 Go 编译缓存', actions=('ask', 'quiet', 'off'), default='ask'),
     'path-delete': dict(title='agent 查到的其他大目录', actions=('ask', 'quiet', 'off'), default='ask'),
     # 11-10 (the main agent's look back, the user: 「都改」): 4–6 simulators open at once took 10–35 GB of a 24 GB Mac.
     'simulator-cap': dict(title='同时开着的模拟器', actions=('auto', 'off'), default='off',

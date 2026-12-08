@@ -202,10 +202,20 @@ def rows_rules(home, now=None):
         seen_titles = set()
         for prop in emergency.open_proposals(home):
             seen_titles.add(prop.get('title'))
+            rc = prop.get('rule_change')
+            spec = agent_plan.RULES.get(rc.get('rule')) if isinstance(rc, dict) else None
+            valid_rc = bool(spec and rc.get('action') in spec['actions'])
+            plan_text = prop.get('plan', '')
+            if valid_rc:
+                effect = '采纳后生效：{} → {}'.format(spec['title'], agent_plan.ACTION_WORDS.get(rc['action'], rc['action']))
+                detail = (plan_text + (' · ' + effect if effect not in plan_text else '')).strip()
+            else:
+                detail = plan_text
             rows.append(dict(id='proposal:' + prop['id'], title=prop.get('title', '策略建议'),
-                             detail=prop.get('plan', ''), category='策略建议', bytes=None, eligible=True,
-                             command=None, kind='ask', tag='待拍板', reason=prop.get('why') or prop.get('plan', ''),
-                             outcome='待确认'))
+                             detail=detail, category='策略建议', bytes=None, eligible=True,
+                             command=None, kind='ask', tag='改规则' if valid_rc else '待拍板',
+                             reason=prop.get('why') or plan_text,
+                             outcome='采纳即生效' if valid_rc else '仅记偏好'))
         for adapt in agent_plan.suggest_adaptations(home, now=now):
             if adapt['title'] in seen_titles:
                 continue
@@ -918,6 +928,18 @@ class Adapter:
         rows = [dict(id='status', title={2: '紧张', 4: '很紧'}.get(pressure, '正常'), category='状态', bytes=None, eligible=False,
                      command=None, detail='', outcome=str(pressure),
                      reason='已持续 {} 分钟'.format(max(1, round((now - since) / 60))) if pressure in (2, 4) and since else '')]
+        unleased_reasons = {'simulator_not_attached', 'awaiting_second_idle_check', 'inspection_unavailable_preserved'}
+        leased_sims = {}
+        latest_at = latest.get('at') or (latest.get('sample') or {}).get('at') or 0
+        if isinstance(latest_at, (int, float)) and abs(now - latest_at) <= 600:
+            for entry in latest.get('external_resources') or []:
+                if entry.get('kind') == 'simulator' and entry.get('eligible') is False and entry.get('reason') not in unleased_reasons:
+                    udid = str(entry.get('id', '')).split(':', 1)[-1].upper()
+                    if udid:
+                        leased_sims[udid] = entry.get('reason') or '设备租约'
+        leak_bytes_limit = 10 * 1073741824
+        daemon_names = {'mds_stores', 'mds', 'mdworker', 'mdworker_shared', 'ReportCrash', 'syslogd', 'logd'}
+        leaks = []
         watched = self.home / '.local/state/dev-resource-guard/watch.json'
         seen = (read_json(watched) if watched.is_file() else None) or {}
         episode = seen.get('episode') or {}
@@ -943,7 +965,12 @@ class Adapter:
         import owners
         for sim in sorted(simulators, key=lambda r: -r['rss_kib']):
             whose = next((g for g in groups or [] if set(g['pids']) & set(sim.get('pids', []))), None)   # know-who AC-06
-            if sim['reason'] == 'simulator_not_attached':
+            sim_udid = str(sim.get('id', '')).upper()
+            if sim['reason'] == 'simulator_not_attached' and sim_udid in leased_sims:
+                rows.append(dict(id='sim:' + sim['id'], title=sim['name'] + ' 模拟器', category='正在用',
+                                 bytes=sim['rss_kib'] * 1024, eligible=False, command=None, detail='', outcome=None,
+                                 tag='link', reason='已被设备租约占用 · 保留'))
+            elif sim['reason'] == 'simulator_not_attached':
                 hours = (now - idle_since.get('simulator:' + sim['id'], now)) / 3600
                 rows.append(dict(id='sim:' + sim['id'], title=sim['name'], category='可以关掉', bytes=sim['rss_kib'] * 1024,
                                  eligible=True, command=None, detail='', outcome=None, tag='free',
@@ -962,9 +989,17 @@ class Adapter:
                 continue
             where, hot = owners.where_words(group), owners.busy_words(group, now)
             nobody = group['owner']['kind'] == 'gone'
+            service_leak = group['owner'].get('kind') == 'service' and (group.get('bytes') or 0) >= leak_bytes_limit
+            if service_leak:
+                leaks.append((group['title'], group['bytes'], group['pids'][0]))
+                tag = 'warn'
+                reason = (hot + ' · ' if hot else '') + '系统服务异常占用 · 不自动强杀，建议在活动监视器重启'
+            else:
+                tag = 'auto' if nobody else 'use'
+                reason = (hot + ' · ' if hot else '') + group['fact']
             rows.append(dict(id='proc:{}'.format(group['pids'][0]), title=group['title'] + (' · ' + where if where else ''),
                              category='正在用', bytes=group['bytes'] or None, eligible=False, command=None, detail='', outcome=None,
-                             tag='auto' if nobody else 'use', reason=(hot + ' · ' if hot else '') + group['fact']))   # the core it burns first
+                             tag=tag, reason=reason))   # the core it burns first
         for proc in ([] if groups is not None else latest.get('top_memory', [])[:8]):
             if proc.get('pid') in inside or any(word in proc.get('name', '') for word in
                                                  ('Simulator', 'SimMetalHost', 'SimRender', 'launchd_sim', 'kernel_task', 'WindowServer')):
@@ -976,9 +1011,24 @@ class Adapter:
             except ValueError:
                 size = None
             idle = str(proc.get('policy', '')).startswith('可安全回收')
-            rows.append(dict(id='proc:{}'.format(proc.get('pid')), title=proc.get('role') or proc.get('name', ''), category='正在用',
+            proc_name = str(proc.get('name', ''))
+            proc_title = proc.get('role') or proc_name
+            service_leak = (bool(size and size >= leak_bytes_limit) and not idle
+                            and (proc_name.endswith('d') or proc_name in daemon_names))
+            if service_leak:
+                leaks.append((proc_title, size, proc.get('pid')))
+                tag = 'warn'
+                reason = '系统服务异常占用 · 不自动强杀，建议在活动监视器重启'
+            else:
+                tag = 'auto' if idle else 'use'
+                reason = '闲置 · 会自动收尾' if idle else '在用 · 不动'
+            rows.append(dict(id='proc:{}'.format(proc.get('pid')), title=proc_title, category='正在用',
                              bytes=size, eligible=False, command=None, detail='', outcome=None,
-                             tag='auto' if idle else 'use', reason='闲置 · 会自动收尾' if idle else '在用 · 不动'))
+                             tag=tag, reason=reason))
+        for title, leak_bytes, pid in reversed(leaks[:2]):
+            rows.insert(1, dict(id='leak:{}'.format(pid), title='系统服务异常占用：' + title, category='说明',
+                                bytes=leak_bytes, eligible=False, command=None, detail='', outcome=None,
+                                reason='{} 占了 {}，属于系统后台，不会自动强杀；建议在活动监视器中退出重启它。'.format(title, gb(leak_bytes))))
         if pressure in (2, 4) and not any(r['category'] in ('可以关掉', '自动处理了') for r in rows):
             busy = sum(1 for r in rows if r['id'].startswith('sim:'))
             rows.insert(1, dict(id='why', title='现在没有能安全关的', category='说明', bytes=None, eligible=False, command=None,

@@ -93,8 +93,11 @@ def _scan(home, cfg, simulators_bytes, now, volumes, info, is_mount, foreground)
     installers = spaces.installers(home, now, foreground=foreground)
     support = spaces.device_support(home, now)
     archives = spaces.archives(home, now)
+    stale_cas = spaces.xcode_cas_stale(home, now)
     trash = spaces.trash_size(home)
     internal_tasks = [t for t in task_list if not t['linked']]
+    xcode_note = ('含 {} 个旧编译缓存分区（共 {:.1f} GB）'.format(len(stale_cas), sum(s['bytes'] for s in stale_cas) / GIB)
+                  if stale_cas else '')
     categories = [
         dict(id='tasks', title='任务目录', bytes=_sum(t['bytes'] for t in internal_tasks), where='内置盘',
              handling='开了外接盘时，空间不够才把闲置 {} 天的整个挪过去；收尾和删除先问你'.format(cfg['auto_idle_days']),
@@ -102,7 +105,7 @@ def _scan(home, cfg, simulators_bytes, now, volumes, info, is_mount, foreground)
         dict(id='simulators', title='模拟器', bytes=simulators_bytes, where='内置盘', handling='先问你',
              note='模拟器不能放外接盘'),
         dict(id='xcode', title='Xcode 构建缓存', bytes=_sum(c['bytes'] for c in derived),
-             where=derived[0]['where'] if derived else '内置盘', handling='自动清过期的；共享后放外接盘', note=''),
+             where=derived[0]['where'] if derived else '内置盘', handling='自动清过期的；共享后放外接盘', note=xcode_note),
         dict(id='toolcaches', title='各工具缓存', bytes=_sum(c['bytes'] for c in caches if c['tool'] != 'xcode'),
              where='、'.join(sorted({c['where'] for c in caches if c['tool'] != 'xcode'})) or '内置盘',
              handling='共享后放外接盘', note='、'.join(sorted({c['name'] for c in caches if c['tool'] != 'xcode'}))),

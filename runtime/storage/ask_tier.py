@@ -15,6 +15,7 @@ import owners as O
 import shared_caches
 import spaces
 import tasks as T
+import toolcaches
 
 PENDING, REQUEST, ASK_STATE = 'pending.json', 'notify-request.json', 'ask-state.json'
 AGENT_ASK_DAYS = 3          # emergency-agent: an ask of the agent's nobody answered leaves the list after this
@@ -28,6 +29,8 @@ LOSES = {
     'trash-empty': '废纸篓里的全部文件，清空后不能恢复',
     'device-support-delete': '下次连这台设备调试时，Xcode 要花几分钟重新准备',
     'archive-delete': '这个版本的安装包和查崩溃用的符号文件',
+    'xcode-cas-delete': '旧版本 Xcode 的编译缓存分区，当前版本不受影响；切回旧版 Xcode 时会重新编译',
+    'go-build-clean': 'Go 编译中间缓存，下次 go build / go test 会自动重新生成',
     'process-stop': '它这次运行的状态，要用时得重新启动它',
     'path-delete': '里面的全部内容（缓存、日志、构建产物这类下次用到会重新生成，别的就没了）',
     'task-move': '不丢东西：整个挪到外接盘，原路径留链接；外接盘拔掉时用不了，没推送的改动只在外接盘上',
@@ -347,6 +350,16 @@ def other_candidates(home, activity, now, add, mounted=None, kinds=None):
         if item['age_days'] >= spaces.ARCHIVE_AGE_DAYS and not activity.reasons(Path(item['path'])):
             add('archive-delete', item['path'], '归档 ' + item['name'], item['bytes'],
                 '{:.0f} 天前打的包'.format(item['age_days']), 'mtime:{:.0f}'.format(item['mtime']))
+    for item in (spaces.xcode_cas_stale(home, now) if kinds is None or 'xcode-cas-delete' in kinds else []):
+        if not activity.reasons(Path(item['path'])):
+            add('xcode-cas-delete', item['path'], 'Xcode 旧编译缓存分区 ' + item['name'], item['bytes'],
+                '{:.0f} 天没用（当前在用 {}）'.format(item['idle_days'], item['active']),
+                'mtime:{:.0f}'.format(item['mtime']))
+    go_cache = spaces.go_build_cache(home) if kinds is None or 'go-build-clean' in kinds else None
+    if go_cache and not activity.reasons(Path(go_cache['path'])) and 'go' not in toolcaches.busy_tools(activity):
+        add('go-build-clean', go_cache['path'], 'Go 编译缓存（go-build）', go_cache['bytes'],
+            '已占 {:.1f} GB，可安全重建'.format(go_cache['bytes'] / GIB),
+            'bytes:{}'.format(go_cache['bytes'] // GIB))
 
 
 def empty_trash():
@@ -648,6 +661,10 @@ def execute(home, cfg, settings, ids, simctl, activity=None, now=None, trash_emp
                 continue
             fresh[key] = dict(item, **checked)
         if key not in fresh:
+            if item['kind'] == 'trash-empty' and spaces.trash_size(home) is None:
+                results.append(dict(id=key, title=item['title'], outcome='已跳过',
+                                    reason='当前进程没有读取废纸篓的权限，请在「资源看板」菜单栏或访达里清空'))
+                continue
             # Rechecked just now: in use again, changed, or already gone. It leaves the list.
             gone.add(key)
             results.append(dict(id=key, title=item['title'], outcome='已跳过', reason='状态已变，不再满足条件或已处理'))
@@ -685,12 +702,19 @@ def execute(home, cfg, settings, ids, simctl, activity=None, now=None, trash_emp
                 skipped = emergency.stop_tree(emergency.process_table(), int(target), item['lstart'])
                 if skipped:
                     raise RuntimeError(skipped)
-            elif item['kind'] in ('installer-delete', 'device-support-delete', 'archive-delete', 'path-delete'):
+            elif item['kind'] in ('installer-delete', 'device-support-delete', 'archive-delete', 'path-delete', 'xcode-cas-delete'):
                 path = Path(target)
                 if path.is_dir() and not path.is_symlink():
                     T.remove_tree(path)
                 else:
                     path.unlink()
+            elif item['kind'] == 'go-build-clean':
+                path = Path(target)
+                if path.is_dir() and not path.is_symlink():
+                    T.remove_tree(path)
+                elif path.is_symlink() or path.exists():
+                    path.unlink()
+                path.mkdir(parents=True, exist_ok=True)
             else:
                 remove_task(target, cfg, archive=fresh[key].get('archive'))
                 drop_task_cache(settings, Path(target).name, activity)

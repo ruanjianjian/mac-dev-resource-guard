@@ -56,6 +56,7 @@ GIT_SECONDS = 15              # one git call while gathering the material; slowe
 COLLECT_SECONDS = 180         # the whole material; past this, the rest of the repositories are not looked at
 ORPHAN_HOURS = 24
 ORPHAN_CPU_SECONDS = 2.0      # CPU an orphan may burn between the look and the stop and still count as idle
+SYSTEM_LEAK_GIB = 10.0
 ASK_KINDS = ('simulator-delete', 'simulator-shutdown', 'task-delete', 'process-stop', 'path-delete', 'task-move', 'pin-release')
 # 11-10 (the user set the target to 100 GB): 「没达到目标的话，agent 要自己去想办法出方案，然后强提醒用户去看」.
 SHORT_HOURS = 6        # below the user's target, above the danger line or not: the agent works out a plan this often
@@ -131,8 +132,9 @@ STEPS = (
     # 11-10, the user: 「资源管理 agent 就应该…根据实际情况给出新的资源整理方案。而不是现在这样很呆板的」.
     '像顾问一样先算账：df 看还剩多少、离目标差多少；du 看主目录里谁最大（~、~/Library、任务目录、模拟器、临时目录），'
     '分成必须留在内置盘的、能挪到外接盘的、能删的三类。规则凑不够数时，想想是不是做法本身有问题（比如任务都建在内置盘上、'
-    '某个程序一直在攒副本、同一种东西删了又长回来），这种要改做法的，用 `emergency propose --note "标题" --summary '
-    '"要怎么改、能腾多少、代价是什么" --why "算账的依据"` 提给用户；proposals 是已经提过、还没答复的，别重复提。',
+    '某个程序一直在攒副本、同一种东西删了又长回来），这种要改规则或做法的，用 `emergency propose --note "标题" --summary '
+    '"要怎么改、能腾多少、代价是什么" --why "算账的依据"`（能对应一条规则就带上 `--rule <规则> --rule-action <做法> '
+    '[--param 名=值]`，点「采纳」立即生效；不要把待修源码当提案）；proposals 是已经提过、还没答复的，别重复提。',
     '底线，后台会拒绝：正在用的、有没提交或没推送改动的、被用户保护的不动；App 本身、数据库、容器、调试器不关；'
     '会丢东西的只能列给用户。',
     '学到了以后也用得上的经验，记成一条规则：`emergency lesson --when "遇到什么情况" --do "该怎么做、为什么"`；'
@@ -153,8 +155,8 @@ DAILY_STEPS = (
     '用户反复同意、从没忽略的同一类事，后台会自己改成「你同意过，直接做」（plan_changes 里 by 是 learned）；'
     '看它改得对不对，不对就写进 --need 告诉用户。',
     '再看这段时间为什么总是紧：规则是不是凑不够数、同一种东西是不是删了又长回来。有更好的做法（比如外接盘当工作盘、'
-    '改某个工具的缓存位置），用 `emergency propose --note "标题" --summary "要怎么改、能腾多少、代价" --why "依据"` '
-    '提给用户；proposals 里已经提过的别重复。',
+    '改某个工具的缓存位置或规则参数），用 `emergency propose --note "标题" --summary "要怎么改、能腾多少、代价" --why "依据"`'
+    '（对应规则修改带上 `--rule <规则> --rule-action <做法> [--param 名=值]`，不要提改源码类的开发任务）提给用户；proposals 里已经提过的别重复。',
     '以后用得上的写成经验：`emergency lesson --when "遇到什么情况" --do "该怎么做、为什么"`；已有的那条不对，'
     '加 `--replaces <id>` 改写。old_notes 是以前的流水笔记，不是规则：有用的改写成规则（带 --replaces）。',
     '最后 `emergency done --cause "这段时间为什么紧（或不紧）" --summary "子 agent 做得怎样、记了什么经验"`。'
@@ -173,7 +175,7 @@ REVIEW_STEPS = (
     '开发工具的并发和内存上限你可以直接调：`emergency env <变量名> --decision <值|off> --why "哪个工具读它、为什么这个数"`'
     '（先确认这个工具这个版本真的读它），内存宽松了就撤掉；tool_env 是现在设着的。',
     '再出新方案：agent 能改的规则用 `emergency rule <规则> --decision <做法> --why` 直接改；要改做法、要用户拍板的用 '
-    '`emergency propose --note "标题" --summary "要怎么改、能省多少、代价" --why "证据"`，一个做法一条。',
+    '`emergency propose --note "标题" --summary "要怎么改、能省多少、代价" --why "证据"`（对应规则改动的带上 `--rule <规则> --rule-action <做法>`），一个做法一条。',
     '学到以后也用得上的，记成经验：`emergency lesson --when "遇到什么情况" --do "该怎么做、为什么"`。',
     '最后 `emergency done --summary "给用户的回答：哪些不必要、各占多少、方案是什么" --cause "证据从哪来"`；'
     '要用户拍板的写 --need。',
@@ -931,6 +933,30 @@ def repo_facts(task, repo, prs, deadline=None):
                 unsaved=unsaved_work(repo), pr=prs(repo))
 
 
+def leased_simulators(home, activity=None, now=None):
+    """{UDID: owner label} for simulators currently leased via devlease or reported protected by dev-memory."""
+    now = time.time() if now is None else now
+    leased = {}
+    udid_re = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+    for ref in (getattr(activity, 'lease_refs', None) or ()):
+        for match in udid_re.findall(str(ref)):
+            leased[match.upper()] = 'devlease'
+    latest = Path(home) / '.local/state/dev-memory/latest.json'
+    try:
+        data = json.loads(latest.read_text()) if latest.is_file() else {}
+    except (OSError, ValueError):
+        data = {}
+    at = data.get('at') or (data.get('sample') or {}).get('at') or 0
+    if isinstance(at, (int, float)) and abs(now - at) <= 600:
+        unleased_reasons = {'simulator_not_attached', 'awaiting_second_idle_check', 'inspection_unavailable_preserved'}
+        for entry in data.get('external_resources') or []:
+            if entry.get('kind') == 'simulator' and entry.get('eligible') is False and entry.get('reason') not in unleased_reasons:
+                udid = str(entry.get('id', '')).split(':', 1)[-1].upper()
+                if udid:
+                    leased.setdefault(udid, entry.get('reason') or '设备租约')
+    return leased
+
+
 def collect(home, cfg, settings, reason, now=None, activity=None, simctl=auto_tier.default_simctl, table=None,
             cwd_of=cwds, prs=pull_request, sizer=None, free=None, report=None, managed=None, budget=COLLECT_SECONDS):
     """The 告急材料: what is wrong, the biggest things with their evidence, and what the user chose before.
@@ -986,12 +1012,16 @@ def collect(home, cfg, settings, reason, now=None, activity=None, simctl=auto_ti
     roots = [Path(r['path']) for r in cfg['task_roots']]
     pending = ask_tier.load(home, ask_tier.PENDING, ask_tier.empty_pending())
     seen = watch_state(home)
+    leased = leased_simulators(home, activity, now)
     try:
         table = process_table() if table is None else table
         jobs = (launchd_jobs() or set()) if managed is None else managed
-        groups, helpers = who_now(seen, table, jobs, now)
+        groups, helpers = who_now(seen, table, jobs, now, leased=leased)
     except (OSError, subprocess.SubprocessError):
         groups, helpers = [], []
+    anomalies = [dict(tool=g['tool'], gib=round(g['bytes'] / GIB, 1), pids=g['pids'][:4],
+                      note='系统服务异常占用，不能自动强杀，建议提示用户在活动监视器重启')
+                 for g in groups if (g.get('owner') or {}).get('kind') == 'service' and g['bytes'] >= SYSTEM_LEAK_GIB * GIB]
     return dict(
         schema=1, at=now, reason=reason, rgs=str(RGS),
         why=why_words(reason, free, settings.critical_free_gib * GIB, memory_pressure()),
@@ -1000,7 +1030,8 @@ def collect(home, cfg, settings, reason, now=None, activity=None, simctl=auto_ti
                   external=str(cfg['external_root']) if cfg['external_root'] else None,
                   external_ready=bool(cfg['external_root']) and auto_tier.volume_ready(cfg['external_root']),
                   external_free_gib=external_free(cfg)),
-        memory=dict(pressure={0: '读不到', 1: '正常', 2: '警告', 4: '严重'}.get(memory_pressure(), '未知'), swap=swap_usage()),
+        memory=dict(pressure={0: '读不到', 1: '正常', 2: '警告', 4: '严重'}.get(memory_pressure(), '未知'),
+                    swap=swap_usage(), anomalies=anomalies),
         who=[dict(line=O.line(g, now), pids=g['pids'][:8], gib=round(g['bytes'] / GIB, 1), cores=g['cores'], owner=g['owner'])
              for g in groups[:10]],
         companions=helpers, trend=trend(seen.get('samples', []), now), watch_did=watch_did(seen, now),
@@ -1038,7 +1069,7 @@ def watch_state(home):
         return {}
 
 
-def who_now(seen, table, managed, now, run=subprocess.run):
+def who_now(seen, table, managed, now, run=subprocess.run, leased=None):
     """know-who AC-01 for the material: who holds memory and CPU, and which companions may go and why.
     The watch's agent clocks are used as they are; nothing is written back."""
     agents = seen.get('agents', {})
@@ -1057,7 +1088,7 @@ def who_now(seen, table, managed, now, run=subprocess.run):
     served = {int(p): (v['clients'], v['since']) for p, v in seen.get('served', {}).items()
               if int(p) in table and table[int(p)]['lstart'] == v['lstart']}   # the watch's: who is connected to each server
     groups = O.group(O.describe(table, top + [p for p in hot if p not in top], where, agents, managed, now, sizes=sizes, hot=hot,
-                                links=served), now)
+                                links=served, leased=leased), now)
     helpers = []
     for pid in mates:
         quiet = seen.get('seen', {}).get(str(pid))
@@ -1228,7 +1259,7 @@ def done_check(folder, found):
 
 
 def decide(folder, action, target=None, why='', note='', summary='', cause='', need='', when='', then='', replaces='',
-           checked=False):
+           checked=False, rule='', rule_action='', params=None):
     """One decision of the agent's, checked against the material it was given. `checked`: a decision carried
     back in a reply, after the run (done_check has nothing more to ask by then)."""
     folder = Path(folder)
@@ -1293,6 +1324,25 @@ def decide(folder, action, target=None, why='', note='', summary='', cause='', n
         if not (note.strip() and summary.strip() and why.strip()):
             raise ValueError('方案要有标题、内容和依据：--note "标题" --summary "要怎么改、能腾多少、代价" --why "算账的依据"')
         entry.update(title=note.strip()[:80], plan=summary.strip(), why=why.strip())
+        rule, rule_action = str(rule or '').strip(), str(rule_action or '').strip()
+        if rule or rule_action:
+            spec = agent_plan.RULES.get(rule)
+            if spec is None:
+                raise ValueError('没有这条规则：{}；可选：{}'.format(rule, '、'.join(agent_plan.RULES)))
+            if rule_action not in spec['actions']:
+                raise ValueError('「{}」只能设成：{}'.format(spec['title'], '、'.join(spec['actions'])))
+            rc = dict(rule=rule, action=rule_action)
+            if params:
+                allowed = spec.get('params', {})
+                clean_params = {}
+                for k, v in params.items():
+                    if k not in allowed:
+                        raise ValueError('「{}」没有参数 {}'.format(spec['title'], k))
+                    if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+                        raise ValueError('{} 必须是正数'.format(k))
+                    clean_params[k] = v
+                rc['params'] = clean_params
+            entry['rule_change'] = rc
     elif action == 'lesson':
         when, then, replaces = when.strip(), then.strip(), replaces.strip()
         if not (when and then):
@@ -1431,12 +1481,17 @@ def carry(folder, said):
                 continue
             target = (entry.get('id') if entry.get('action') == 'ask' else entry.get('rule') if entry.get('action') == 'rule'
                       else entry.get('pid') or entry.get('path') or entry.get('id'))
+            rc = entry.get('rule_change') if isinstance(entry.get('rule_change'), dict) else {}
             receipt['recorded'].append(decide(folder, entry['action'], target, why=entry.get('why', ''),
-                                              note=entry.get('to', '') if entry.get('action') == 'rule' else entry.get('note', ''),
-                                              summary=entry.get('summary', ''),
+                                              note=(entry.get('to', '') if entry.get('action') == 'rule'
+                                                    else (entry.get('title') or entry.get('note', '')) if entry.get('action') == 'propose'
+                                                    else entry.get('note', '')),
+                                              summary=(entry.get('plan') or entry.get('summary', '')) if entry.get('action') == 'propose'
+                                              else entry.get('summary', ''),
                                               cause=entry.get('cause', ''), need=entry.get('need', ''),
                                               when=entry.get('when', ''), then=entry.get('then', ''),
-                                              replaces=entry.get('replaces', ''), checked=True))
+                                              replaces=entry.get('replaces', ''), checked=True,
+                                              rule=rc.get('rule', ''), rule_action=rc.get('action', ''), params=rc.get('params')))
             have.add(key(entry))
         except (ValueError, KeyError, TypeError, AttributeError) as error:
             receipt['refused'].append(dict(line=line[len(CARRY):][:120], why=(str(error) or type(error).__name__).split('\n')[0][:120]))
@@ -1664,15 +1719,18 @@ def decide_proposal(home, proposal_id, accept, now=None):
                         source='panel')
     applied = ''
     rc = target.get('rule_change')
-    if accept and isinstance(rc, dict) and rc.get('rule') and rc.get('action'):
-        try:
-            agent_plan.set_rule(home, rc['rule'], rc['action'],
-                                why='用户采纳建议：' + target.get('title', ''),
-                                by='user', words='采纳了策略建议「{}」'.format(target.get('title', '')),
-                                params=rc.get('params'))
-            applied = '，已更新对应规则'
-        except (ValueError, KeyError) as err:
-            applied = '（规则未自动变更：{}）'.format(err)
+    if accept:
+        if isinstance(rc, dict) and rc.get('rule') and rc.get('action'):
+            try:
+                agent_plan.set_rule(home, rc['rule'], rc['action'],
+                                    why='用户采纳建议：' + target.get('title', ''),
+                                    by='user', words='采纳了策略建议「{}」'.format(target.get('title', '')),
+                                    params=rc.get('params'))
+                applied = '，已更新对应规则'
+            except (ValueError, KeyError) as err:
+                applied = '（规则未自动变更：{}）'.format(err)
+        else:
+            applied = '（该建议不含自动规则变更，仅记录偏好）'
     return dict(status='ok', proposal=target,
                 message='已{}「{}」{}。'.format(verb, target.get('title', ''), applied))
 
@@ -1684,8 +1742,11 @@ def add_proposals(home, entries, folder, now):
         return []
     kept = {p['title']: p for p in proposals(home, now)}
     for entry in entries:
-        kept[entry['title']] = dict(id='p{}'.format(int(now * 1000) % 10 ** 9 + len(kept)), at=now, title=entry['title'],
-                                    plan=entry['plan'], why=entry['why'], folder=str(folder), status='open')
+        item = dict(id='p{}'.format(int(now * 1000) % 10 ** 9 + len(kept)), at=now, title=entry['title'],
+                    plan=entry['plan'], why=entry['why'], folder=str(folder), status='open')
+        if isinstance(entry.get('rule_change'), dict):
+            item['rule_change'] = entry['rule_change']
+        kept[entry['title']] = item
     atomic_json(state_root(home) / PROPOSALS, dict(items=list(kept.values())))
     for entry in entries:
         agent_plan.notice(home, '新的整理方案：' + entry['title'], entry['plan'][:280], tab='emergency')
