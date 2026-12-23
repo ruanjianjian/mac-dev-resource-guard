@@ -278,4 +278,20 @@ class AutomaticTests(unittest.TestCase):
             self.assertTrue(any('bootout' in c.args[0] for c in run.call_args_list))
         self.assertEqual(plistlib.loads(p.read_bytes())['ProgramArguments'],[str(app),'--run-tick'])
 
+    def test_a_new_build_of_the_app_is_registered_again_or_macos_refuses_to_start_it(self):
+        # 12-23: 「Launch Constraint Violation」, then EX_CONFIG each round, after the app had been replaced.
+        app=self.home/service.APP_EXECUTABLE; app.parent.mkdir(parents=True); app.write_text('app'); app.chmod(0o755)
+        p=self.home/'Library/LaunchAgents'/f'{service.LABELS["storage"]}.plist';p.parent.mkdir(parents=True)
+        before=dict(Label=service.LABELS['storage'],ProgramArguments=[str(app),'--run-tick'],StartInterval=service.STORAGE_WAKE_SECONDS,
+                    EnvironmentVariables={'PATH':'/the/users/own'})
+        p.write_bytes(plistlib.dumps(before))
+        said=lambda run:[c.args[0][1] for c in run.call_args_list if c.args[0][0]=='launchctl' and c.args[0][1] in ('bootout','bootstrap')]
+        with patch.object(service.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'state = not running\n','')) as run:
+            self.assertTrue(service.enable_job(self.home,'storage',ROOT)['loaded'])
+            self.assertEqual(said(run),['bootout','bootstrap'])
+        self.assertEqual(plistlib.loads(p.read_bytes())['EnvironmentVariables'],{'PATH':'/the/users/own'})
+        with patch.object(service.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'pid = 9\n','')) as run, patch.object(service.time,'sleep'):
+            self.assertIn('reused',service.enable_job(self.home,'storage',ROOT))   # a running round is never cut off
+            self.assertEqual(said(run),[])
+
 if __name__=='__main__':unittest.main()

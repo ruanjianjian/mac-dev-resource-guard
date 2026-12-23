@@ -283,6 +283,17 @@ def enable_job(home, kind, runtime):
             # Same command, older pace (1.3 ran every 12 hours): reload only while idle.
             stop_idle_job(domain, label)
             migrated = True
+        elif command == app_tick:
+            # launchd holds a job to the signature its app had when it was registered: with the new build in place macOS
+            # killed it at launch, round after round (12-22 one round lost, 12-23 until it was registered again).
+            for wait in (2, 2, 2, 0):
+                try:
+                    stop_idle_job(domain, label)
+                    migrated = True
+                    body['EnvironmentVariables'] = previous.get('EnvironmentVariables', body['EnvironmentVariables'])
+                    break
+                except ValueError:   # a round that just woke up: it finds the lock taken and leaves
+                    time.sleep(wait)
         if not migrated:
             return {'kind': kind, 'reused': existing}
     def write_plist(value):
