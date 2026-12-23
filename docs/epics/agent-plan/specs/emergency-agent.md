@@ -51,6 +51,9 @@
 | AC-12 | [核] | 一台只装了 Claude 桌面 App、没在终端登录过 Claude Code 的 Mac | 第一次告急 | 退回「交给 agent」的通知，并且一天一次提醒「还差一步：登录一次 Claude Code」；点一下打开终端，在浏览器里授权一次，以后告急它就能自己来。`emergency status` 写明现在谁能自己来、还差什么 | CLI后端、mac原生 | ✅ | auto: test_emergency.EntryTest.test_one_sign_in_to_claude_code_is_offered_once_a_day、RunnerTest.test_the_recorded_agent_first_then_the_other_then_the_notice、RunnerTest.test_an_older_codex_without_thread_source_still_runs；实测：本机 `claude auth status` 报未登录、`emergency status` 写明 Codex 能自己来；没替你跑登录（要你在浏览器里授权） |
 | AC-10 | [边] | agent 处理完，或 30 分钟还没结束 | `rgs emergency done --summary`，或到时间 | 记下这次告急的结论；Codex 启动本轮被拒绝或回报本轮失败时，回执和通知标明失败，照常提供手动入口；到时间就停掉这次运行，agent 已经记下的决定照样处理 | CLI后端 | ✅ | auto: RunnerTest.test_a_run_that_overstays_is_stopped_and_its_decisions_still_apply、RunnerTest.test_a_run_that_breaks_clears_itself_and_hands_over |
 | AC-13 | [核] | 后台复盘或用户发起专项复盘 | 启动主 agent | 后台能接管时，接着「资源看板 · 资源管理」或原 Claude Code 会话。Codex 桌面端占用主会话时，用后台自己的沙盒做一次临时复盘，读本轮回执和经验，结束后归档，保留主会话供下次续跑。主会话被删后再建。单次告急仍单开会话，结束后归档。 | CLI后端 | ✅ | auto: RunnerTest.test_every_codex_run_continues_the_one_thread、RunnerTest.test_every_claude_run_continues_the_one_session、RunnerTest.test_a_decision_the_sandbox_would_not_take_comes_back_in_the_reply |
+| AC-14 | [核] | Mac 的系统设置里设了代理（没有设自动代理脚本），后台由系统启动、环境里没有代理变量 | 后台启动 agent | agent 用系统设置里的代理连服务，不走代理的地址照系统设置；环境里已经有代理变量时用已有的；代理指向本机、但代理 App 没开时，直接连 | CLI后端 | ✅ | auto: SystemProxyTest 两条、RunnerTest.test_a_run_hands_the_proxy_to_the_agent；实测（12-22）：在和后台一样的环境里，读到系统代理后 Codex 正常回复 |
+| AC-15 | [核] | 残留后台所在的任务一天内还有文件改动，或者里面还有别的程序在跑 | agent 想关它 | 不能直接关：材料里标出「它的任务一天内还有人动过」，`emergency stop` 拒绝并提示改用 `ask process-stop` 列给用户；后台执行前再查一遍任务里的文件和程序，查不清也不关 | CLI后端 | ✅ | auto: ApplyTest.test_a_leftover_stays_while_someone_still_uses_its_task、ApplyTest.test_a_leftover_of_a_task_in_use_can_only_be_put_to_the_user |
+| AC-16 | [边] | Mac 上既有 Codex App 自带的 codex，又有用 Homebrew 或 npm 另装的 | 后台启动 Codex | 先用 App 自带的（跟着 App 更新，两份共用同一个设置文件）；没装 App 才用另装的 | CLI后端 | ✅ | auto: RunnerTest.test_the_codex_that_comes_with_the_app_goes_before_an_older_copy；实测（12-22）：另装的 0.154.0 报「不支持这个模型」，App 自带的 0.180.0 在后台环境里正常回复 |
 
 ## 变更记录
 
@@ -67,3 +70,4 @@
 | CH-09 | 2026-11-03 | AC-03 每天 4 次改成 12 次，到上限通知用户一次；内存一直紧时，有新情况 30 分钟后就再叫（[告急时先查清为什么](agent-investigates.md) CH-03，RAW-46～48） | [需求变更] |
 | CH-10 | 2026-11-04 | AC-03 去掉每天的次数上限（RAW-53）：11-04 夜里 23:32 到 08:08 叫了 9 次、次次「没有能安全处理的」，12 次在 08:08 用完；之后一直紧，它到 14:42 才能再来。现在只保留「一次只跑一个」和「情况没变不重复叫」 | [需求变更] |
 | CH-11 | 2026-11-18 | 桌面占用主会话时，用后台沙盒做一次临时复盘。Codex 每轮实际成功才记为完成，失败保留错误供排查。 | [缺陷] |
+| CH-12 | 2026-12-22 | 加 AC-14～AC-16（RAW-54）：<br>• 后台由系统启动，环境里只有 HOME 和 PATH，没有代理；这台 Mac 平时靠代理连服务，Claude 在后台连续 25 次没跑起来，换成 Codex 直连也一样连不上；<br>• 有一轮 agent 把另一个会话正在测试用的 6 个服务判成没人管（父进程已退出、不占 CPU），执行前被人工停下。「没有父进程、不占 CPU」不等于没人用；<br>• 后台先找到的是 Homebrew 装的旧 Codex，它不认设置里的模型 | [缺陷] |

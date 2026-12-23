@@ -113,6 +113,50 @@ class FakeRun:
         return subprocess.CompletedProcess(args, 0, '', '')
 
 
+SCUTIL = """<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : *.local
+    3 : <local>
+  }
+  HTTPEnable : 1
+  HTTPPort : 7897
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7897
+  SOCKSProxy : 127.0.0.1
+}
+"""
+
+
+class SystemProxyTest(unittest.TestCase):
+    def proxy(self, out=SCUTIL, env=None, up=True):
+        return E.system_proxy(env or {}, run=lambda args, **kw: subprocess.CompletedProcess(args, 0, out, ''),
+                              reachable=lambda host, port: up)
+
+    def test_the_agent_gets_the_proxy_this_mac_is_set_to_use(self):
+        got = self.proxy()
+        self.assertEqual((got['HTTPS_PROXY'], got['https_proxy'], got['HTTP_PROXY']), ('http://127.0.0.1:7897',) * 3)
+        self.assertEqual(got['NO_PROXY'], 'localhost,127.0.0.1,::1,192.168.0.0/16,.local')
+        self.assertNotIn('ALL_PROXY', got)                            # not every agent speaks SOCKS
+        only_socks = '\n'.join(line for line in SCUTIL.splitlines() if 'HTTP' not in line)
+        self.assertEqual(self.proxy(only_socks)['ALL_PROXY'], 'socks5h://127.0.0.1:7897')
+
+    def test_nothing_is_added_when_there_is_no_proxy_to_use(self):
+        self.assertEqual(self.proxy('<dictionary> {\n}\n'), {})
+        self.assertEqual(self.proxy(SCUTIL.replace('Enable : 1', 'Enable : 0')), {})
+        self.assertEqual(self.proxy(up=False), {})                    # the proxy App is closed: go straight out
+        self.assertEqual(self.proxy(env={'https_proxy': 'http://10.0.0.2:8080'}), {})   # what is set already wins
+
+        def broken(args, **kw):
+            raise subprocess.TimeoutExpired(args, 10)
+        self.assertEqual(E.system_proxy({}, run=broken), {})
+
+
 class RunnerTest(AskFixture):
     def setUp(self):
         super().setUp()
@@ -121,6 +165,27 @@ class RunnerTest(AskFixture):
         self.folder = self.home / 'run'; self.folder.mkdir()
         (self.folder / E.MATERIAL).write_text('{}')
         which = patch.object(E.shutil, 'which', return_value=None); which.start(); self.addCleanup(which.stop)
+
+    def test_the_codex_that_comes_with_the_app_goes_before_an_older_copy(self):
+        app = executable(self.home / 'Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
+        with patch.object(E, 'CODEX_APPS', (self.home / 'nowhere/codex', app)), \
+                patch.object(E.shutil, 'which', return_value=str(self.codex)):
+            self.assertEqual(E.codex_binary(self.home), app)
+        with patch.object(E, 'CODEX_APPS', ()):
+            self.assertEqual(E.codex_binary(self.home), self.codex)   # no App: the copy that is there
+
+    def test_a_run_hands_the_proxy_to_the_agent(self):
+        (self.folder / E.MATERIAL).write_text(json.dumps(dict(at=NOW, orphans=[], tasks=[], simulators=[], waiting=[], companions=[])))
+        seen = {}
+
+        def codex(home, folder, prompt, env, timeout, popen=None):
+            seen.update(env)
+            return dict(agent='codex', status='done', thread='t', said='')
+
+        with patch.object(E, 'run_codex', codex):
+            E.run(self.home, self.cfg(), self.settings, 'disk', self.folder, 'codex', now=NOW,
+                  proxy=lambda: {'HTTPS_PROXY': 'http://127.0.0.1:7897'})
+        self.assertEqual((seen['HTTPS_PROXY'], seen[E.DIR_ENV]), ('http://127.0.0.1:7897', str(self.folder)))
 
     def test_the_recorded_agent_first_then_the_other_then_the_notice(self):
         self.assertEqual(E.runners(self.home, None, env={}, run=FakeRun()), [])          # nobody logged in
@@ -544,6 +609,34 @@ class ApplyTest(AskFixture):
         self.assertEqual(kills, [])
         self.assertIsNone(E.stop_orphan(entry, self.table(), kill, sleep=lambda s: None, managed=set()))
         self.assertEqual(kills, [(999992, signal.SIGTERM), (999991, signal.SIGTERM)])   # children first
+
+    def test_a_leftover_stays_while_someone_still_uses_its_task(self):
+        busy, quiet = self.task('busy', 0), self.task('quiet', 9)
+        row = dict(ppid=1, age=30 * 3600, cpu=1.0, rss=2 ** 20, lstart='x', command='node server.mjs')
+        table = {71: dict(row, pid=71), 72: dict(row, pid=72), 80: dict(row, pid=80, ppid=79, age=60, command='claude')}
+        look = lambda task, cwd: E.task_in_use(self.cfg(), task, table=table, managed=set(),
+                                               cwd_of=lambda pids: {p: cwd[p] for p in pids if p in cwd})
+        alone = {71: str(quiet), 72: str(quiet / 'main')}
+        self.assertIn('一天内还有人动过', look(str(busy), {71: str(busy)}))
+        self.assertIn('PID 80', look(str(quiet), {**alone, 80: str(quiet / 'main')}))   # a session works in it
+        self.assertIsNone(look(str(quiet), alone))                    # two leftovers do not hold each other
+        self.assertIsNone(look(None, {}))                             # a helper outside every task: as before
+        kills = []
+        stop = lambda task: E.stop_orphan(dict(pid=71, lstart='x', cpu_seconds=1.0, task=str(task)), table,
+                                          lambda pid, sig: kills.append(pid), sleep=lambda s: None, managed=set(),
+                                          busy=lambda path: look(path, alone))
+        self.assertIn('没动', stop(busy))
+        self.assertEqual(kills, [])
+        self.assertIsNone(stop(quiet))
+        self.assertEqual(kills, [71])
+
+    def test_a_leftover_of_a_task_in_use_can_only_be_put_to_the_user(self):
+        folder = E.new_folder(self.home, NOW)
+        orphan = dict(pid=71, lstart='x', cpu_seconds=1.0, task='/w/shop', in_use='它的任务一天内还有人动过')
+        (folder / E.MATERIAL).write_text(json.dumps(dict(orphans=[orphan, dict(orphan, pid=72, in_use=None)], companions=[], tasks=[])))
+        with self.assertRaisesRegex(ValueError, 'ask process-stop:71'):
+            E.decide(folder, 'stop', '71', why='父进程不在了')
+        self.assertEqual(E.decide(folder, 'stop', '72', why='父进程不在了')['task'], '/w/shop')   # checked again before it is done
 
     def test_a_task_moves_without_the_idle_days_but_never_with_unsaved_work(self):
         fresh = self.task('fresh', 0)
