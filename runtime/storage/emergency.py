@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -56,6 +57,7 @@ GIT_SECONDS = 15              # one git call while gathering the material; slowe
 COLLECT_SECONDS = 180         # the whole material; past this, the rest of the repositories are not looked at
 ORPHAN_HOURS = 24
 ORPHAN_CPU_SECONDS = 2.0      # CPU an orphan may burn between the look and the stop and still count as idle
+TASK_BUSY_HOURS = 24          # a task someone worked in this recently keeps its services, parent or not
 SYSTEM_LEAK_GIB = 10.0
 ASK_KINDS = ('simulator-delete', 'simulator-shutdown', 'task-delete', 'process-stop', 'path-delete', 'task-move', 'pin-release')
 # 11-10 (the user set the target to 100 GB): 「没达到目标的话，agent 要自己去想办法出方案，然后强提醒用户去看」.
@@ -383,13 +385,17 @@ def claude_logged_in(home, env=None, run=subprocess.run):
         return False
 
 
+# The Codex App (named ChatGPT.app on some Macs) ships the codex command and updates it with itself.
+CODEX_APPS = (Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'),
+              Path('/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'),
+              Path('/Applications/Codex.app/Contents/Resources/codex'))
+
+
 def codex_binary(home):
-    # The Codex App (named ChatGPT.app on some Macs) ships the codex command; others install it on their own.
-    for path in (shutil.which('codex'), Path(home) / '.local/bin/codex', Path('/opt/homebrew/bin/codex'),
-                 Path('/usr/local/bin/codex'),
-                 Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'),
-                 Path('/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex'),
-                 Path('/Applications/Codex.app/Contents/Resources/codex')):
+    """The App's own codex first (AC-16): the settings file is shared, and a copy installed once with Homebrew or npm
+    falls behind until it no longer knows the model the App chose (12-22)."""
+    for path in (*CODEX_APPS, shutil.which('codex'), Path(home) / '.local/bin/codex', Path('/opt/homebrew/bin/codex'),
+                 Path('/usr/local/bin/codex')):
         if path and Path(path).is_file() and os.access(path, os.X_OK):
             return Path(path)
     return None
@@ -444,6 +450,58 @@ def runners(home, preferred, env=None, run=subprocess.run, runner_pref=None):
         elif name == 'gemini' and gemini_binary(home) and gemini_logged_in(home, env):
             ready.append(name)
     return ready
+
+
+PROXY_NAMES = ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY')
+
+
+def listening(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def system_proxy(env=None, run=subprocess.run, reachable=listening):
+    """The proxy set in System Settings, as the variables command-line agents read (AC-14). launchd starts the
+    background with only HOME and PATH, so an agent that works in Terminal could not reach its service from here:
+    25 runs in a row failed before anyone noticed (12-22). Nothing when the variables are already there, when no
+    proxy is set, or when it points at a proxy App on this Mac that is not running."""
+    env = os.environ if env is None else env
+    if any(env.get(name) or env.get(name.lower()) for name in PROXY_NAMES):
+        return {}
+    try:
+        out = run(['/usr/sbin/scutil', '--proxy'], capture_output=True, text=True, timeout=10).stdout or ''
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    said = dict(re.findall(r'^\s*([A-Za-z]+) : (\S+)\s*$', out, re.M))
+
+    def address(kind):
+        host, port = said.get(kind + 'Proxy'), said.get(kind + 'Port', '')
+        if said.get(kind + 'Enable') != '1' or not host or not port.isdigit():
+            return None
+        if host in ('127.0.0.1', 'localhost', '::1') and not reachable(host, int(port)):
+            return None
+        return '{}:{}'.format('[{}]'.format(host) if ':' in host else host, port)
+
+    web, secure, socks = address('HTTP'), address('HTTPS'), address('SOCKS')
+    found = {}
+    if web:
+        found['HTTP_PROXY'] = 'http://' + web
+    if secure:
+        found['HTTPS_PROXY'] = 'http://' + secure
+    if socks and not secure:   # not every agent speaks SOCKS: only when there is nothing else for https
+        found['ALL_PROXY'] = 'socks5h://' + socks
+    if not found:
+        return {}
+    direct = ['localhost', '127.0.0.1', '::1']
+    for each in re.findall(r'^\s*\d+ : (\S+)\s*$', out, re.M):
+        each = each[1:] if each.startswith('*.') else each
+        if each != '<local>' and each not in direct:
+            direct.append(each)
+    found['NO_PROXY'] = ','.join(direct)
+    return dict(found, **{name.lower(): value for name, value in found.items()})
 
 
 def note_session(folder, **session):
@@ -821,6 +879,32 @@ def leftovers(roots, table, cwd_of, managed):
         return []   # ps or lsof too slow right now: no leftovers listed this time, never a crash
 
 
+def task_in_use(cfg, folder, now=None, table=None, cwd_of=cwds, managed=None):
+    """Why a leftover's task is still someone's, or None. A service left running on purpose has no parent and burns
+    no CPU either: the agent once chose six of a task another session was testing with (12-22, AC-15). Someone is
+    still there when a file changed in the last day, or when a process that is not itself a leftover works inside."""
+    now = time.time() if now is None else now
+    task = next((t for t in T.discover(cfg) if folder and str(t.path) == str(folder)), None)
+    if task is None:
+        return None
+    try:
+        latest = T.latest_write(task.real, T.skip_names(cfg), stop_after=now - TASK_BUSY_HOURS * 3600)
+    except T.Unreadable:
+        return '查不清它的任务还有没有人在用'
+    if now - latest < TASK_BUSY_HOURS * 3600:
+        return '它的任务 {} 一天内还有人动过'.format(task.path.name)
+    try:
+        table = process_table() if table is None else table
+        roots = [r['path'] for r in cfg['task_roots']]
+        left = {p for o in orphans(roots, table, cwd_of, managed=managed) for p in descendants(table, o['pid'])}
+        where = cwd_of([p for p in table if p not in left])
+    except (OSError, subprocess.SubprocessError):
+        return '查不清它的任务还有没有人在用'
+    inside = str(task.real).rstrip('/') + '/'
+    here = next((p for p, cwd in sorted(where.items()) if (cwd + '/').startswith(inside)), None)
+    return '还有别的程序在它的任务 {} 里（PID {}）'.format(task.path.name, here) if here else None
+
+
 def _task_of(path, task_roots):
     for root in task_roots:
         root = str(root).rstrip('/') + '/'
@@ -1022,6 +1106,10 @@ def collect(home, cfg, settings, reason, now=None, activity=None, simctl=auto_ti
     anomalies = [dict(tool=g['tool'], gib=round(g['bytes'] / GIB, 1), pids=g['pids'][:4],
                       note='系统服务异常占用，不能自动强杀，建议提示用户在活动监视器重启')
                  for g in groups if (g.get('owner') or {}).get('kind') == 'service' and g['bytes'] >= SYSTEM_LEAK_GIB * GIB]
+    left = leftovers(roots, table, cwd_of, set() if table is not None and managed is None else managed)
+    fresh = {t['path'] for t in tasks_found if t.get('idle_days') is not None and t['idle_days'] * T.DAY < TASK_BUSY_HOURS * 3600}
+    for each in left:   # the cheap look; stop_orphan() checks every file again
+        each['in_use'] = '它的任务一天内还有人动过' if each['task'] in fresh else None
     return dict(
         schema=1, at=now, reason=reason, rgs=str(RGS),
         why=why_words(reason, free, settings.critical_free_gib * GIB, memory_pressure()),
@@ -1035,7 +1123,7 @@ def collect(home, cfg, settings, reason, now=None, activity=None, simctl=auto_ti
         who=[dict(line=O.line(g, now), pids=g['pids'][:8], gib=round(g['bytes'] / GIB, 1), cores=g['cores'], owner=g['owner'])
              for g in groups[:10]],
         companions=helpers, trend=trend(seen.get('samples', []), now), watch_did=watch_did(seen, now),
-        orphans=leftovers(roots, table, cwd_of, set() if table is not None and managed is None else managed),
+        orphans=left,
         simulators=sorted(sims, key=lambda s: -s['gib']),
         tasks=sorted(tasks_found, key=lambda t: -(t['gib'] or 0))[:25],
         waiting=[dict(id=i['id'], title=i['title'], state=i['state']) for i in pending['items']],
@@ -1273,8 +1361,12 @@ def decide(folder, action, target=None, why='', note='', summary='', cause='', n
         if orphan is None and mate is None:
             raise ValueError('{} 不在告急材料里能直接关的（orphans，或 companions 里 may_stop 的）；主人还在的，'
                              '用 `emergency ask process-stop:{}` 列给用户'.format(target, target))
+        if orphan is not None and orphan.get('in_use'):
+            raise ValueError('{}：{}，不能直接关；真要关，用 `emergency ask process-stop:{}` 列给用户'.format(
+                target, orphan['in_use'], target))
         if orphan is not None:
-            entry.update(pid=orphan['pid'], lstart=orphan['lstart'], cpu_seconds=orphan['cpu_seconds'], why=why)
+            entry.update(pid=orphan['pid'], lstart=orphan['lstart'], cpu_seconds=orphan['cpu_seconds'],
+                         task=orphan.get('task'), why=why)
         else:
             entry.update(pid=mate['pid'], lstart=mate['lstart'], companion=True, why=why)
     elif action == 'move':
@@ -1514,8 +1606,9 @@ def decisions(folder):
 
 # ---- after the agent: recheck the floor, then do it (AC-06~08, AC-10) -----------------------------------------
 
-def stop_orphan(entry, table=None, kill=os.kill, sleep=time.sleep, managed=None):
-    """Stop it only if it is still the same orphan, a day or more old, and idle since the agent looked."""
+def stop_orphan(entry, table=None, kill=os.kill, sleep=time.sleep, managed=None, busy=None):
+    """Stop it only if it is still the same orphan, a day or more old, idle since the agent looked, and nobody is
+    using its task any more (`busy` says why someone is)."""
     table = process_table() if table is None else table
     row = table.get(entry['pid'])
     if row is None:
@@ -1531,6 +1624,9 @@ def stop_orphan(entry, table=None, kill=os.kill, sleep=time.sleep, managed=None)
     cpu = sum(table[p]['cpu'] for p in tree if p in table)
     if cpu - entry.get('cpu_seconds', cpu) > ORPHAN_CPU_SECONDS:
         return '这段时间它还在干活，没动'
+    held = busy(entry.get('task')) if busy else None
+    if held:
+        return held + '，没动'
     return stop_tree(table, entry['pid'], entry['lstart'], kill=kill, sleep=sleep)
 
 
@@ -1782,7 +1878,8 @@ def apply(home, cfg, settings, folder, now=None, table=None, activity_factory=No
     made = decisions(folder)
     done = []
     for entry in (e for e in made if e['action'] == 'stop'):
-        skipped = stop_companion(home, entry, table) if entry.get('companion') else stop_orphan(entry, table)
+        skipped = stop_companion(home, entry, table) if entry.get('companion') else stop_orphan(
+            entry, table, busy=lambda task: task_in_use(cfg, task, table=table))
         done.append(dict(entry, result=skipped or '已关掉'))
     pins, _ = StorageManager(settings)._pins(now)
     for entry in (e for e in made if e['action'] == 'move'):
@@ -1870,7 +1967,7 @@ def run(home, cfg, settings, reason, folder, runner, now=None, **hooks):
 
 
 def _run(home, cfg, settings, reason, folder, runner, now=None, popen=subprocess.Popen, applier=apply, collector=collect,
-         judger=judge):
+         judger=judge, proxy=system_proxy):
     """Hand the agent its material, let it decide, then do what passes the floor (AC-04~10)."""
     now = time.time() if now is None else now
     folder = Path(folder)
@@ -1881,7 +1978,7 @@ def _run(home, cfg, settings, reason, folder, runner, now=None, popen=subprocess
                     else collector(home, cfg, settings, reason, now))
         if not main:
             snapshots(folder, popen)
-    env = dict(os.environ, **{DIR_ENV: str(folder)})
+    env = dict(os.environ, **{DIR_ENV: str(folder)}, **proxy())
     before = load_state(home)
     streak = (before.get('run') or {}).get('streak', 1)
     when = time.strftime('%m-%d %H:%M', time.localtime(now))
