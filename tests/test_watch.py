@@ -10,9 +10,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_tiers import TierFixture
+import agent_plan
 import emergency as E
 import watch as W
-from storage import GIB
+from storage import GIB, StorageManager
 
 NOW = 1_800_000_000.0
 DAY = 86400
@@ -190,6 +191,75 @@ class IdleServerTest(WatchFixture):
         self.assertNotIn(301, {pid for pid, _ in self.kills})           # a database never
 
 
+class WantedServerTest(WatchFixture):
+    """12-23: services of a task waiting for its phone test have no parent and nobody connected for a day either."""
+    def later(self, folder, hours=13, rule=None, command='node /w/a/web/node_modules/.bin/vite --port 5253'):
+        readings = Readings(pressure=1, share=0.85, folders={102: str(folder)})
+        readings.sockets = sockets((102, [('127.0.0.1:5253', 'LISTEN')]))
+        table = {102: row(102, command, hours=200, gib=1.0)}
+        if rule:
+            agent_plan.set_rule(self.home, 'idle-servers', rule, by='user', words='早点关')
+        now = time.time()
+        (W.state_root(self.home) / W.STATE).unlink(missing_ok=True)   # each call is a server of its own
+        self.tick(now, readings, table)
+        self.table, self.readings, self.at = table, readings, now + hours * 3600
+        with patch.object(E, 'cwds', return_value={102: str(folder)}):
+            return self.tick(self.at, readings, table)
+
+    def test_one_the_user_said_to_leave_or_waiting_for_acceptance_stays(self):
+        kept, pinned, free = (self.task(name, 40) for name in ('kept', 'pinned', 'free'))
+        agent_plan.add_keep(self.home, kept, '还要用', by='user')
+        StorageManager(self.settings).pin(pinned / 'app/build', '待验收', 'someone', days=30)
+        self.assertEqual(self.later(kept / 'app')['stopped'], [])
+        [why] = W.status(self.home, self.at)['kept_servers']
+        self.assertIn('你说过先别动', why)
+        self.assertEqual(self.later(pinned / 'app')['stopped'], [])
+        self.assertIn('待验收', W.status(self.home, self.at)['kept_servers'][0])
+        self.assertEqual(self.kills, [])
+        self.assertEqual([s['pid'] for s in self.later(free / 'app')['stopped']], [102])
+
+    def test_a_task_worked_in_today_keeps_its_servers_unless_the_user_asked_for_sooner(self):
+        task = self.task('busy', 40)
+        now = time.time() + 13 * 3600
+        os.utime(task / 'app/main.swift', (now - 3600, now - 3600))
+        self.assertEqual(self.later(task / 'app')['stopped'], [])
+        self.assertIn('一天内还有人动过', W.status(self.home, self.at)['kept_servers'][0])
+        with patch.object(E, 'task_in_use', side_effect=AssertionError('asked again within the hour')):
+            self.assertEqual(self.tick(self.at + 1800, self.readings, self.table)['stopped'], [])
+        self.assertEqual([s['pid'] for s in self.later(task / 'app', rule='auto')['stopped']], [102])   # their own waiting time
+
+    def test_a_task_is_looked_through_once_whatever_it_runs_and_one_task_a_minute(self):
+        # 12-23: eight idle servers of one task, each looked through on its own, took six minutes.
+        asked, state, cfg = [], {}, self.cfg()
+        def look(cfg, task, now, table, managed=None):
+            asked.append((task, now))
+            return '还有人' if task == 'a' else None
+        with patch.object(E, 'task_in_use', side_effect=look):
+            ask = lambda task, now: W.task_wanted(state, cfg, task, {}, set(), now)
+            self.assertEqual([ask('a', NOW), ask('a', NOW), ask('b', NOW)], ['还有人', '还有人', '下一分钟再查它的任务'])
+            self.assertEqual([ask('a', NOW + 60), ask('b', NOW + 60), ask('b', NOW + 60)], ['还有人', None, None])
+            self.assertEqual(asked, [('a', NOW), ('b', NOW + 60)])
+            ask('b', NOW + 120); ask('a', NOW + 3700)                # 「nobody」 is not kept, 「someone」 for an hour
+            self.assertEqual(asked[2:], [('b', NOW + 120), ('a', NOW + 3700)])
+
+    def test_a_task_too_big_to_look_through_counts_as_used(self):
+        with patch.object(E, 'TASK_LOOK_SECONDS', -1):
+            self.assertEqual(self.later(self.task('huge', 40) / 'app')['stopped'], [])
+        self.assertIn('查不清它的任务还有没有人在用', W.status(self.home, self.at)['kept_servers'][0])
+
+    def test_what_every_phone_or_tunnel_shares_is_never_idle(self):
+        for command in ('adb -L tcp:5037 fork-server server --reply-fd 4', '/usr/bin/ssh -fN -L 9000:db:9000 box'):
+            self.assertEqual(self.later('/', command=command)['stopped'], [])
+        self.assertEqual(self.kills, [])
+
+    def test_an_unreadable_mark_or_folder_keeps_it(self):
+        task = self.task('unsure', 40)
+        path = StorageManager(self.settings).pins_path
+        path.parent.mkdir(parents=True, exist_ok=True); path.write_text('{broken')
+        self.assertEqual(self.later(task / 'app')['stopped'], [])
+        self.assertIn('保护标记读不出来', W.status(self.home, self.at)['kept_servers'][0])
+
+
 class LeftoverTest(WatchFixture):
     def test_streams_go_at_once_helpers_after_hours_of_quiet_services_never(self):
         table = {
@@ -358,6 +428,50 @@ class QueueTest(WatchFixture):
         self.tick(NOW + 3600, lambda args, **kwargs: run(args, **kwargs) if args[0] == '/usr/bin/top' else calm(args, **kwargs), table)
         [tsc] = [g for g in W.load(self.home)['who']['groups'] if g['tool'] == 'tsc']
         self.assertGreater(tsc['bytes'], 8 * 2 ** 30)
+
+    def test_a_dev_server_is_not_a_job_and_never_holds_a_test_back(self):
+        # 12-23: `vite` had 21 hours of CPU behind it, so it was 「the furthest along」 and the real test would have waited.
+        table = {1: row(1, 'node /a/node_modules/.bin/vite --port 5173', hours=21, cpu=9000.0, gib=3.0),
+                 2: row(2, 'node /a/node_modules/.bin/tsx watch src/index.ts', hours=21, cpu=8000.0, gib=3.0),
+                 3: row(3, 'node /a/node_modules/.bin/next dev', hours=21, cpu=7000.0, gib=3.0),
+                 4: row(4, 'node /a/node_modules/.bin/webpack serve', hours=21, cpu=6000.0, gib=3.0),
+                 5: row(5, 'node (vitest)', hours=0.1, cpu=50.0, gib=3.0)}
+        readings = Readings(pressure=4)
+        readings.sockets = sockets((4, [('127.0.0.1:8080', 'LISTEN')]))   # recognised by what it does, whatever its name
+        self.assertEqual(self.tick(NOW, readings, table)['paused'], [])
+        table[6] = row(6, 'node /b/node_modules/.bin/vite build', hours=0.1, cpu=20.0, gib=3.0)
+        self.assertEqual([p['pid'] for p in self.tick(NOW + 60, readings, table)['paused']], [6])
+
+    def test_one_build_is_one_job_however_many_compilers_it_runs(self):
+        xcode = '/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -scheme Runner'
+        swift = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend -frontend -c a.swift'
+        go = '/opt/homebrew/Cellar/go/1.25/libexec/pkg/tool/darwin_arm64/compile -o /tmp/x.a -p big'
+        table = {10: row(10, xcode, ppid=9, hours=0.5, gib=0.1),
+                 11: row(11, '/Applications/Xcode.app/Contents/SharedFrameworks/SWBBuildService', ppid=10, hours=0.5),
+                 12: row(12, swift, ppid=11, hours=0.4, cpu=400.0, gib=3.0), 13: row(13, swift, ppid=11, hours=0.4, cpu=300.0, gib=3.0),
+                 9: row(9, '/bin/zsh -c /a/xcodebuild ; /b/node_modules/.bin/tsc', ppid=99, hours=0.5),
+                 20: row(20, 'go test ./...', ppid=99, hours=0.2),
+                 21: row(21, go, ppid=20, hours=0.1, cpu=90.0, gib=6.0), 22: row(22, go, ppid=20, hours=0.1, cpu=80.0, gib=2.0)}
+        self.assertEqual((W.job_of(table, 12), W.job_of(table, 22)), (10, 20))      # not the shell that started it
+        result = self.tick(NOW, Readings(pressure=4), table)
+        self.assertEqual(sorted(p['pid'] for p in result['paused']), [21, 22])      # never one compiler of a build for another
+        self.kills.clear()
+        del table[12]
+        self.tick(NOW + 60, Readings(pressure=4), table)
+        self.assertEqual(self.kills, [])                                            # the build in front goes on
+        for pid in (10, 13):
+            del table[pid]
+        table[11] = dict(table[11], ppid=1)                                         # Xcode's service stays, with nothing to do
+        self.tick(NOW + 120, Readings(pressure=4), table)
+        self.assertEqual(sorted(self.kills), [(21, signal.SIGCONT), (22, signal.SIGCONT)])   # the whole job goes, not half of it
+
+    def test_queueing_can_be_off_while_the_watch_stays_on(self):
+        self.tick(NOW, Readings(pressure=4), self.checks())
+        self.kills.clear()
+        agent_plan.set_rule(self.home, 'heavy-queue', 'off', why='这台 Mac 的编译已经有自己的队')
+        result = self.tick(NOW + 60, Readings(pressure=4), self.checks())
+        self.assertEqual(sorted(self.kills), [(pid, signal.SIGCONT) for pid in (2, 3, 4)])   # what waited goes at once
+        self.assertEqual((result['on'], result['paused'], W.load(self.home)['paused']), (True, [], []))
 
     def test_apps_databases_and_light_jobs_are_never_queued(self):
         table = {1: row(1, '/Applications/Claude.app/Contents/MacOS/Claude', hours=1, cpu=900.0, gib=6.0),

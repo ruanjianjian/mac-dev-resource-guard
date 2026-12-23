@@ -55,17 +55,19 @@ def skip_names(cfg):
     return set(PRUNE_NAMES) | set(cfg.get('prune_names', [])) | {'.git'}
 
 
-def latest_write(path, skipped, stop_after=None):
+def latest_write(path, skipped, stop_after=None, seconds=None):
     """Newest mtime of anything but build outputs and git internals (our own git calls touch .git).
 
     With stop_after, the walk ends at the first entry newer than it: a busy folder is
-    answered quickly, while an idle one still gets its real age for ordering.
+    answered quickly, while an idle one still gets its real age for ordering. Past `seconds`, Unreadable.
     """
-    newest = 0.0
+    newest, until = 0.0, None if seconds is None else time.monotonic() + seconds
     def failed(error):
         raise Unreadable(error.errno, '目录无法完整读取：' + str(error.filename))
     for folder, dirs, files in os.walk(path, followlinks=False, onerror=failed):
         dirs[:] = [d for d in dirs if d not in skipped]
+        if until is not None and time.monotonic() > until:
+            raise Unreadable(None, '文件太多，没看完：' + str(path))
         for name in dirs + files:
             try:
                 newest = max(newest, os.lstat(os.path.join(folder, name)).st_mtime)

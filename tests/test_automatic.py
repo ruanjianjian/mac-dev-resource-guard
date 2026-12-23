@@ -67,6 +67,30 @@ class AutomaticTests(unittest.TestCase):
         self.assertTrue(jobs[0]['loaded']);self.assertEqual(result['reused'],jobs)
         self.assertEqual(len(list(p.parent.glob('*.plist'))),1)
 
+    def test_a_memory_job_without_the_watch_gets_one_beside_it(self):
+        agents=self.home/'Library/LaunchAgents';agents.mkdir(parents=True)
+        script=self.home/'old/dev_memory.py';script.parent.mkdir();script.write_text('def tick(): pass\n')
+        body=dict(Label='com.ruanjianjian.dev-idle-cleanup',ProgramArguments=['python3',str(script),'tick'],StartInterval=60)
+        foreign=agents/'com.ruanjianjian.dev-idle-cleanup.plist';foreign.write_bytes(plistlib.dumps(body))
+        watch=agents/(service.LABELS['watch']+'.plist')
+        loaded=lambda args,**kwargs:subprocess.CompletedProcess(args,0,'state = not running\n','')
+        with patch.object(service.subprocess,'run',side_effect=loaded):
+            self.assertTrue(service.keep_watching(self.home,ROOT)['loaded'])
+            made=plistlib.loads(watch.read_bytes())
+            self.assertEqual((made['ProgramArguments'][1],made['StartInterval']),('tick-watch',60))
+            self.assertEqual(plistlib.loads(foreign.read_bytes()),body)                         # theirs stays as it was
+            self.assertIn('reused',service.keep_watching(self.home,ROOT))                       # an update adds no second one
+            wrapper=self.home/'.local/bin/resource-guard-memory';wrapper.parent.mkdir(parents=True)
+            new=self.home/'new/dev_memory.py';new.parent.mkdir();new.write_text('def main():\n    proactive_watch()\n')
+            wrapper.write_text('#!/bin/sh\nexec python3 '+str(new)+' "$@"\n')
+            foreign.write_bytes(plistlib.dumps(dict(body,ProgramArguments=[str(wrapper),'tick'])))
+            busy=lambda args,**kwargs:subprocess.CompletedProcess(args,0,'pid = 123\n','')
+            with patch.object(service.subprocess,'run',side_effect=busy):
+                self.assertFalse(service.keep_watching(self.home,ROOT)['removed'])              # mid-minute: next time
+            self.assertTrue(watch.is_file())
+            self.assertTrue(service.keep_watching(self.home,ROOT)['removed'])                   # the memory job watches now
+            self.assertFalse(watch.exists());self.assertIsNone(service.keep_watching(self.home,ROOT))
+
     def test_version_updates_keep_stable_loaded_job(self):
         p=self.home/'Library/LaunchAgents'/f'{service.LABELS["storage"]}.plist';p.parent.mkdir(parents=True)
         command=[str(self.home/'.local/bin/resource-guard-service'),'tick-storage']
