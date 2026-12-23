@@ -235,6 +235,8 @@ def idle_check(task, activity, pins, days, cfg, now=None):
     pinned = pin_reason(pins, task)
     if pinned:
         reasons.append(pinned)
+    if reasons:
+        return reasons, now   # it stays whatever its files say: no need to read through them
     try:
         latest = latest_write(task.real, skip_names(cfg), stop_after=now - days * DAY)
     except Unreadable as error:

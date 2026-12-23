@@ -29,6 +29,9 @@ def load_report(home):
         return None
 
 
+IDLE_SIZE_DAYS = 7   # build outputs can still change in an idle task: measured again this often
+
+
 def _where(path):
     real = os.path.realpath(path)
     return '外接盘' if toolcaches.volume_of(real) else '内置盘'
@@ -41,9 +44,14 @@ def _sum(values):
     return sum(known) if known or not values else None
 
 
-def task_rows(roots, now, idle_days):
-    """Each task folder once: size on the internal disk, how many already sit on the drive, which are idle."""
-    rows = []
+def task_rows(roots, now, idle_days, before=None):
+    """Each task folder once: size on the internal disk, how many already sit on the drive, which are idle.
+
+    Adding up 119 tasks read a busy disk for more than half an hour, four times a day, and held up everything the
+    round does after it (12-23): an idle task nobody wrote in since it was measured keeps its size from `before`
+    (the last report) for IDLE_SIZE_DAYS."""
+    before, rows = before or {}, []
+    known = {t['path']: t for t in before.get('tasks', []) if not t.get('linked')}
     for root in roots:
         try:
             children = sorted(c for c in Path(root['path']).iterdir() if not c.name.startswith('.'))
@@ -53,12 +61,16 @@ def task_rows(roots, now, idle_days):
             if child.is_symlink():
                 rows.append(dict(path=str(child), linked=True, bytes=None, idle=False))
             elif child.is_dir():
+                old, latest = known.get(str(child)) or {}, now
+                sized = old.get('sized_at', before.get('at', 0))
                 try:
                     latest = T.latest_write(child, T.skip_names({'prune_names': []}), stop_after=now - idle_days * T.DAY)
                     idle = now - latest >= idle_days * T.DAY
                 except T.Unreadable:
                     idle = False
-                rows.append(dict(path=str(child), linked=False, bytes=T.size(child), idle=idle))
+                if not (idle and old.get('bytes') is not None and latest < sized and now - sized < IDLE_SIZE_DAYS * T.DAY):
+                    old, sized = dict(bytes=T.size(child)), now
+                rows.append(dict(path=str(child), linked=False, bytes=old['bytes'], idle=idle, sized_at=sized))
     return rows
 
 
@@ -83,7 +95,8 @@ def _scan(home, cfg, simulators_bytes, now, volumes, info, is_mount, foreground)
     # A background checkup reads nothing on external drives or in Downloads (macOS would ask and wait).
     found = discover.scan(home, [dict(path=str(r['path']), external=r['external']) for r in cfg['task_roots']], volumes, info, is_mount,
                           look_inside=foreground)
-    task_list = task_rows(found['roots'], now, cfg['auto_idle_days'])
+    # The user asking for a checkup gets everything measured now.
+    task_list = task_rows(found['roots'], now, cfg['auto_idle_days'], None if foreground else load_report(home))
     caches = toolcaches.inspect(home, cfg['external_root'], touch_external=foreground)
     xcode = home / 'Library/Developer/Xcode'
     derived = [c for c in caches if c['tool'] == 'xcode']

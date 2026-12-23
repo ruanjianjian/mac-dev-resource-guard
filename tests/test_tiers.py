@@ -126,6 +126,8 @@ class TaskTests(TierFixture):
         busy = Activity(open_paths=[(42, str(task / 'app/main.swift'))])
         self.assertTrue(tasks.idle_check(item, busy, {}, 3, cfg)[0])
         self.assertTrue(tasks.idle_check(item, Activity(), {str(task): {'reason': 'keep'}}, 3, cfg)[0])
+        with patch.object(tasks, 'latest_write', side_effect=AssertionError('read through a task that stays anyway')):
+            tasks.idle_check(item, busy, {}, 3, cfg); tasks.idle_check(item, Activity(), {str(task): {'reason': 'keep'}}, 3, cfg)
         (task / 'app/new.swift').write_text('fresh')
         self.assertTrue(tasks.idle_check(item, Activity(), {}, 3, cfg)[0])
 
