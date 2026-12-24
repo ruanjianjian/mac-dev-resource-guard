@@ -58,6 +58,7 @@ COLLECT_SECONDS = 180         # the whole material; past this, the rest of the r
 ORPHAN_HOURS = 24
 ORPHAN_CPU_SECONDS = 2.0      # CPU an orphan may burn between the look and the stop and still count as idle
 TASK_BUSY_HOURS = 24          # a task someone worked in this recently keeps its services, parent or not
+TASK_LOOK_SECONDS = 60        # one task's files; a task too big to look through counts as still used
 SYSTEM_LEAK_GIB = 10.0
 ASK_KINDS = ('simulator-delete', 'simulator-shutdown', 'task-delete', 'process-stop', 'path-delete', 'task-move', 'pin-release')
 # 11-10 (the user set the target to 100 GB): 「没达到目标的话，agent 要自己去想办法出方案，然后强提醒用户去看」.
@@ -888,7 +889,8 @@ def task_in_use(cfg, folder, now=None, table=None, cwd_of=cwds, managed=None):
     if task is None:
         return None
     try:
-        latest = T.latest_write(task.real, T.skip_names(cfg), stop_after=now - TASK_BUSY_HOURS * 3600)
+        latest = T.latest_write(task.real, T.skip_names(cfg), stop_after=now - TASK_BUSY_HOURS * 3600,
+                                seconds=TASK_LOOK_SECONDS)
     except T.Unreadable:
         return '查不清它的任务还有没有人在用'
     if now - latest < TASK_BUSY_HOURS * 3600:

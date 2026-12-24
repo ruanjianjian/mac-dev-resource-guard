@@ -57,6 +57,9 @@ RULES = {
                           params={'max_booted': 2, 'quiet_minutes': 30}),
     'idle-servers': dict(title='没人管、没人连的开发服务', actions=('tight', 'auto', 'off'), default='tight',
                          params={'quiet_hours': 12}),
+    # 12-23, the user: 「排队跑是不是就慢了？对我的项目开发来说」. On a Mac whose builds already wait in a queue of
+    # their own, pausing them a second time only adds waiting: it can be off without turning the whole watch off.
+    'heavy-queue': dict(title='内存快紧时，让挤在一起的重型编译和测试排队', actions=('tight', 'off'), default='tight'),
     'task-move': dict(title='有没保存改动的闲置任务挪到外接盘', actions=('ask', 'quiet', 'off'), default='ask'),
     # 11-16: pins set before they had a date kept done work for weeks; one this many days old is listed for the user
     # to take off (only the mark goes; what it covered is then handled by the other rules).
@@ -331,6 +334,8 @@ def rule_words(rid, entry):
     if rid == 'idle-servers' and entry['action'] != 'off':
         return '{}起它的会话已经不在、{:g} 小时没人连的就关掉'.format(
             '内存快紧时，' if entry['action'] == 'tight' else '', entry['params']['quiet_hours'])
+    if rid == 'heavy-queue' and entry['action'] == 'tight':
+        return '内存快紧时，几个编译、测试挤在一起就先跑一个，其余暂停等着，最多 20 分钟'
     hours = entry['params'].get('stream_hours')
     if rid == 'simulator-shutdown' and hours:
         words += '（看画面或日志超过 {:g} 小时算没人用）'.format(hours)

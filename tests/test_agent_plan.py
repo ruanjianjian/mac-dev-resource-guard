@@ -27,7 +27,7 @@ class RulesTest(AskFixture):
             'simulator-shutdown': 'ask', 'simulator-delete': 'ask', 'runtime-delete': 'ask', 'task-delete': 'ask',
             'installer-delete': 'ask', 'trash-empty': 'ask', 'device-support-delete': 'ask', 'archive-delete': 'ask',
             'xcode-cas-delete': 'ask', 'go-build-clean': 'ask',
-            'path-delete': 'ask', 'task-move': 'ask', 'simulator-cap': 'off', 'idle-servers': 'tight',
+            'path-delete': 'ask', 'task-move': 'ask', 'simulator-cap': 'off', 'idle-servers': 'tight', 'heavy-queue': 'tight',
             'build-slots': 'clean', 'pin-release': 'ask', 'task-shipped': 'ask', 'shared-caches': 'ask'})
         self.assertTrue(all(rule['set_by'] == 'default' and not rule['locked'] for rule in plan['rules'].values()))
         agent_plan.plan_path(self.home).parent.mkdir(parents=True, exist_ok=True)

@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -309,6 +310,27 @@ class CheckupTest(CacheFixture):
         self.assertTrue(cfg['auto_enabled'] and cfg['ask_enabled'] and cfg['caches_enabled'] and cfg['xcode_compile_cache'])
         self.assertEqual(cfg['external_root'], self.home / 'Volumes/T9/dev-resource-guard')
         self.assertEqual(cfg['task_roots'][0]['external'], self.home / 'Volumes/T9/dev-resource-guard/tasks/worktrees')
+
+    def test_an_idle_task_is_not_added_up_again_until_written_in_or_a_week_old(self):
+        # 12-23: du over 119 task folders, nearly all idle, four times a day on a busy disk.
+        self.task('20261001-old', idle_days=5); self.task('20261020-new', idle_days=0)
+        asked, size = [], checkup.T.size
+        with patch.object(checkup.T, 'size', side_effect=lambda p: asked.append(Path(p).name) or size(p)):
+            def again(foreground=False, now=None):
+                del asked[:]
+                (self.home / 'Volumes/T9').mkdir(parents=True, exist_ok=True)
+                tiers_config.update(self.home, dict(task_roots=[dict(path=str(self.root))]))
+                report = checkup.scan(self.home, tiers_config.load(self.home), simulators_bytes=0, now=now, foreground=foreground,
+                                      volumes=self.home / 'Volumes', info=drive_info({'T9': USB}), is_mount=lambda m: True)
+                return {t['path'].rsplit('/', 1)[1]: t['bytes'] for t in report['tasks']}, [a for a in asked if a.startswith('2026')]
+            first, measured = again()
+            self.assertEqual(measured, ['20261001-old', '20261020-new'])
+            second, measured = again()
+            self.assertEqual((second, measured), (first, ['20261020-new']), 'the idle one keeps its size')
+            self.assertEqual(again(foreground=True)[1], ['20261001-old', '20261020-new'], 'the user asked: all of it, now')
+            self.assertEqual(again(now=time.time() + 8 * 86400)[1], ['20261001-old', '20261020-new'], 'a week on')
+            (self.root / '20261001-old' / 'note.txt').write_text('back at work')
+            self.assertIn('20261001-old', again()[1])
 
     def test_hand_written_settings_are_kept_and_not_duplicated(self):
         self.task('20261001-old', idle_days=5)

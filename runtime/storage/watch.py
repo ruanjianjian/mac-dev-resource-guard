@@ -19,10 +19,11 @@ import signal
 import subprocess
 import time
 
-from storage import GIB, atomic_json
+from storage import GIB, StorageManager, atomic_json
 import agent_plan
 import emergency as E
 import owners as O
+import portable_config
 import tiers_config
 
 STATE = 'watch.json'
@@ -40,14 +41,22 @@ HEAVY_BYTES = GIB // 2        # what is still in memory; a job the Mac already s
 SWAPPED_GIB = 2.0             # this much in swap and ps no longer tells what each one holds (know-who AC-07)
 HELPER_IDLE_HOURS = O.AGENT_QUIET_HOURS   # a server this long without CPU of its own is abandoned
 SERVER_IDLE_HOURS = 12        # a dev server nobody connected to, with no CPU of its own, this long after its starter left
+WANTED_AGAIN = 3600           # a task found in use is looked through again after this
 BIG_SESSION_BYTES = 300 * 2 ** 20
 SESSION_HOURS = 3
 # Build, type-check, bundle and test tools: heavy for a while, then done. Never an App, a database or a debugger.
-HEAVY = re.compile(r'node_modules/\.bin/(?:tsc|vue-tsc|vitest|jest|webpack|next|vite|esbuild|eslint|tsx)\b|^node \((?:vitest|jest)\b'
+# 12-23: `vite`, `next dev` and `tsx` serve for days; the one with the most CPU behind it became 「the furthest along」 and
+# would have held every real test back. Go compiles in a program of its own, 6 GB for one package.
+HEAVY = re.compile(r'node_modules/\.bin/(?:tsc|vue-tsc|vitest|jest|webpack|esbuild|eslint)\b|node_modules/\.bin/(?:next|vite) build\b'
+                   r'|^node \((?:vitest|jest)\b|/pkg/tool/[^/\s]+/(?:compile|link)\s'
                    r'|(?:^|/)(?:swift-frontend|swiftc|swift-build|xcodebuild|clang|clang\+\+|cargo|rustc|kotlinc|javac)(?:\s|$)'
                    r'|GradleWorkerMain|KotlinCompileDaemon|(?:^|/)go (?:build|test|vet)\b'
                    # 11-10: a Flutter compile (dartaotruntime, 4 GB) was never queued; the analysis server is not a build.
                    r'|frontend_server(?:_aot)?\.dart\.snapshot|flutter_tools\.snapshot (?:build|test|run|assemble)\b')
+BUILD_SERVICE = re.compile(r'(?:^|/)(?:SWBBuildService|XCBBuildService)(?:\s|$)')   # what runs Xcode's compilers
+SHELLS = ('sh', 'bash', 'zsh', 'fish', 'dash')
+# Listening and nobody connected is how these wait: every phone on the Mac shares one adb, a tunnel is only used now and then.
+SHARED = re.compile(r'^(?:\S*/)?(?:adb|ssh|autossh|telepresence|tailscaled)(?:\s|$)')
 
 
 def state_root(home):
@@ -137,9 +146,28 @@ def signal_one(kill, pid, sig):
         return False
 
 
+def job_of(table, pid):
+    """The outermost build or test command a process works for, itself when there is none: the compilers of one
+    xcodebuild are one job, two type checks started from one shell are two (AC-03)."""
+    root, current, seen = pid, table.get(pid), set()
+    while current is not None and current['pid'] not in seen:
+        seen.add(current['pid'])
+        program = Path(current['command'].split(' ', 1)[0]).name.lstrip('-')
+        if program not in SHELLS and (HEAVY.search(current['command']) or BUILD_SERVICE.search(current['command'])):
+            root = current['pid']
+        current = table.get(current['ppid'])
+    return root
+
+
+def still_building(table, leader):
+    """Whether the job in front still runs: Xcode's build service stays after its last compiler is done."""
+    return bool(leader and alive_same(table, leader)
+                and any(HEAVY.search(table[p]['command']) for p in E.descendants(table, leader['pid']) if p in table))
+
+
 def release(state, table, kill, now, everything=False):
     """Let queued jobs go again (AC-03): when told to, after the time limit, or when their parent is gone; and one
-    more whenever nothing queued is running."""
+    more, with all of its processes, whenever nothing queued is running."""
     kept, let_go = [], []
     for entry in state.get('paused', []):
         row = alive_same(table, entry)
@@ -152,15 +180,16 @@ def release(state, table, kill, now, everything=False):
             state.setdefault('freed', []).append(dict(pid=entry['pid'], lstart=entry['lstart']))
         else:
             kept.append(entry)
-    leader = state.get('leader')
-    if kept and (leader is None or alive_same(table, leader) is None):
-        nxt = kept.pop(0)   # the one queued first goes next
-        signal_one(kill, nxt['pid'], signal.SIGCONT)
-        let_go.append(nxt)
-        state['leader'] = dict(pid=nxt['pid'], lstart=nxt['lstart'])
+    if kept and not still_building(table, state.get('leader')):
+        job = kept[0].get('job', kept[0]['pid'])   # the one queued first goes next
+        for entry in [e for e in kept if e.get('job', e['pid']) == job]:
+            signal_one(kill, entry['pid'], signal.SIGCONT)
+            let_go.append(entry)
+            kept.remove(entry)
+        front = table.get(job) or let_go[-1]
+        state['leader'] = dict(pid=front['pid'], lstart=front['lstart'])
     state['paused'] = kept
-    current = state.get('leader')
-    if not kept and (current is None or alive_same(table, current) is None):
+    if not kept and not still_building(table, state.get('leader')):
         state.pop('leader', None)   # the job that was let go last stays the one running, so it is not paused again
     state['freed'] = [f for f in state.get('freed', []) if alive_same(table, f)]
     return let_go
@@ -179,25 +208,27 @@ def heavy_jobs(table, own=(), sizes=None):
     return sorted(rows, key=lambda r: -r['cpu'])
 
 
-def queue(state, table, kill, now, own=(), sizes=None):
-    """Keep the job furthest along running, pause the rest (AC-03). Returns what was paused."""
+def queue(state, table, kill, now, own=(), sizes=None, serving=()):
+    """Keep the job furthest along running, pause the rest (AC-03). Returns what was paused. `serving`: what waits
+    for connections is a server, not a job that ends."""
     paused_pids = {p['pid'] for p in state.get('paused', [])}
     freed = {(f['pid'], f['lstart']) for f in state.get('freed', [])}
-    running = [r for r in heavy_jobs(table, own, sizes) if r['pid'] not in paused_pids]
-    if len(running) < 2:
+    running = [r for r in heavy_jobs(table, own, sizes) if r['pid'] not in paused_pids and r['pid'] not in serving]
+    jobs = {r['pid']: job_of(table, r['pid']) for r in running}
+    if len(set(jobs.values())) < 2:
         return []
     # The ones already let go come first: they keep running; only the others can wait.
     running = sorted(running, key=lambda r: ((r['pid'], r['lstart']) not in freed, -r['cpu']))
-    leader = running[0]
-    rest = [r for r in running[1:] if (r['pid'], r['lstart']) not in freed]
-    if state.get('leader') and alive_same(table, state['leader']) and state['leader']['pid'] in {r['pid'] for r in running}:
-        leader = table[state['leader']['pid']]
-        rest = [r for r in running if r['pid'] != leader['pid'] and (r['pid'], r['lstart']) not in freed]
-    state['leader'] = dict(pid=leader['pid'], lstart=leader['lstart'])
+    front = jobs[running[0]['pid']]
+    if state.get('leader') and alive_same(table, state['leader']) and state['leader']['pid'] in jobs.values():
+        front = state['leader']['pid']
+    rest = [r for r in running if jobs[r['pid']] != front and (r['pid'], r['lstart']) not in freed]
+    state['leader'] = dict(pid=front, lstart=table[front]['lstart'])
     done = []
     for row in rest:
         if signal_one(kill, row['pid'], signal.SIGSTOP):
-            entry = dict(pid=row['pid'], lstart=row['lstart'], ppid=row['ppid'], since=now, gib=round(row['rss'] / GIB, 1),
+            entry = dict(pid=row['pid'], lstart=row['lstart'], ppid=row['ppid'], job=jobs[row['pid']], since=now,
+                         gib=round(row['rss'] / GIB, 1),
                          name=short_name(row['command']))
             state.setdefault('paused', []).append(entry)
             done.append(entry)
@@ -243,14 +274,55 @@ def links(seen, table):
             if int(p) in table and table[int(p)]['lstart'] == v['lstart']}
 
 
-def idle_servers(state, table, kill, sleep, now, managed, own=(), hours=SERVER_IDLE_HOURS):
+def task_wanted(state, cfg, task, table, managed, now):
+    """Why its task is still used, or None. Looking through 200,000 files takes ten seconds of a busy disk, and one task
+    ran eight idle servers (12-23: 6 minutes for one round): a task in use is asked about once an hour, whatever it
+    runs, and no more than one task is looked through a minute."""
+    seen = state['tasks'] = {k: v for k, v in state.get('tasks', {}).items() if now - v['at'] < WANTED_AGAIN}
+    known = seen.get(task)
+    if known and (known['why'] or known['at'] == now):   # 「nobody」 is only good for the minute it was found
+        return known['why']
+    if any(v['at'] == now for v in seen.values()):
+        return '下一分钟再查它的任务'
+    why = E.task_in_use(cfg, task, now, table, managed=managed)
+    seen[task] = dict(at=now, why=why)
+    return why
+
+
+def wanted(state, home, cfg, plan, table, cwd, managed, now, whole_task):
+    """Why a server nobody has connected to for hours still has to stay, or None (AC-08): it waits for someone to try
+    the work out, or the user said to leave its folder alone. `whole_task`: with the rule's own waiting time, also
+    when its task was worked in within a day; a shorter time the user set themselves is what they want."""
+    if not cwd:
+        return '查不到它在哪个文件夹'
+    entry = agent_plan.kept(plan, cwd)
+    if entry:
+        return '你说过先别动 {}'.format(entry['path'])
+    if not cfg:
+        return '设置读不出来'
+    task = E._task_of(cwd, [r['path'] for r in cfg['task_roots']])
+    try:
+        pins, errors = StorageManager(portable_config.configure(home))._pins(now)
+    except (OSError, ValueError):
+        return '保护标记读不出来'
+    if errors:
+        return '保护标记读不出来'
+    inside = lambda path, root: (str(path).rstrip('/') + '/').startswith(str(root).rstrip('/') + '/')
+    pin = next((p for p in pins if inside(cwd, p) or task and inside(p, task)), None)
+    if pin:
+        return '它的任务有保护标记：{}'.format((pins[pin].get('reason') or pin)[:60])
+    return task_wanted(state, cfg, task, table, managed, now) if whole_task and task else None
+
+
+def idle_servers(state, table, kill, sleep, now, managed, own=(), hours=SERVER_IDLE_HOURS, keep=None):
     """Dev servers whose starter is gone and that nobody has connected to, using no CPU of their own, for
     SERVER_IDLE_HOURS: stopped with the job that started them, while memory is getting tight (11-09: two vite
     servers had waited 3 and 9 days with nobody connected). Never a database or a service launchd runs, never one
-    whose job still serves someone."""
+    whose job still serves someone. `keep(pid)` says why one has to stay."""
     stopped, ended = [], set()
     served_ = state.get('served', {})
     idle = lambda p: str(p) in served_ and now - served_[str(p)]['since'] >= hours * 3600
+    held = state['held'] = []
     for key, entry in served_.items():
         pid, row = int(key), table.get(int(key))
         if (row is None or pid in own or pid in ended or row['lstart'] != entry['lstart'] or not idle(pid)
@@ -260,8 +332,12 @@ def idle_servers(state, table, kill, sleep, now, managed, own=(), hours=SERVER_I
         while table[root]['ppid'] > 1 and table[root]['ppid'] in table:
             root = table[root]['ppid']
         tree = E.descendants(table, root)
-        if any(any(word in table[p]['command'] for word in E.NEVER) for p in tree if p in table) \
+        if any(any(word in table[p]['command'] for word in E.NEVER) or SHARED.search(table[p]['command']) for p in tree if p in table) \
                 or any(str(p) in served_ and not idle(p) for p in tree):
+            continue
+        why = keep(pid) if keep else None
+        if why:
+            held.append('{}：{}'.format(O.tool(row['command']), why))
             continue
         if E.stop_tree(table, root, table[root]['lstart'], kill=kill, sleep=sleep) is None:
             ended.update(tree)
@@ -367,11 +443,22 @@ def words(stopped, paused, users, sessions, hot=()):
     return '；'.join(parts) + '。' if parts else ''
 
 
-def tick(home, now=None, run=subprocess.run, table=None, kill=os.kill, sleep=time.sleep, managed=None,
-         notice=agent_plan.notice, emergency_tick=None):
-    """One minute of watching (AC-01～05). Never raises for a slow Mac: what cannot be read is skipped this minute."""
+def tick(home, now=None, emergency_tick=None, **hooks):
+    """One minute of watching (AC-01～05), one at a time: two at once would each write the list of paused jobs, and one
+    left off it would never go again."""
     now = time.time() if now is None else now
     home = Path(home)
+    state_root(home).mkdir(parents=True, exist_ok=True)
+    with (state_root(home) / 'watch.lock').open('a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        result = minute(home, now, **hooks)
+    if emergency_tick is not None and result['on']:
+        result['emergency'] = emergency_tick(home, now)
+    return result
+
+
+def minute(home, now, run=subprocess.run, table=None, kill=os.kill, sleep=time.sleep, managed=None, notice=agent_plan.notice):
+    """Never raises for a slow Mac: what cannot be read is skipped this minute."""
     try:
         cfg = tiers_config.load(home)
     except tiers_config.ConfigError:
@@ -394,9 +481,12 @@ def tick(home, now=None, run=subprocess.run, table=None, kill=os.kill, sleep=tim
     tight = squeeze(state['samples'], now)
     why = soon(state['samples'], now)
     result = dict(on=True, tight=tight, early=why, stopped=[], paused=[], released=[])
+    plan, served_now = agent_plan.load(home), {}
+    queueing = plan['rules']['heavy-queue']['action'] == 'tight'
     if table is not None:
         calm = [s for s in state['samples'] if now - s['at'] <= NORMAL_TO_RELEASE * 60 + 30]
-        everything = why is None and len(calm) >= NORMAL_TO_RELEASE and all(s['pressure'] <= 1 for s in calm[-NORMAL_TO_RELEASE:])
+        everything = not queueing or (why is None and len(calm) >= NORMAL_TO_RELEASE
+                                      and all(s['pressure'] <= 1 for s in calm[-NORMAL_TO_RELEASE:]))
         result['released'] = release(state, table, kill, now, everything=everything)
     groups = []
     # While tight, or with much in swap, most of what each one holds is swapped or compressed, which ps does not see
@@ -416,12 +506,19 @@ def tick(home, now=None, run=subprocess.run, table=None, kill=os.kill, sleep=tim
             observe(state, [dict(pid=p, lstart=table[p]['lstart'], cpu_seconds=sum(table[c]['cpu'] for c in E.descendants(table, p) if c in table))
                             for p in companions(table, [os.getpid()], managed) if O.companion(table[p]['command']) in O.SERVERS], now)
             result['stopped'] = leftovers(state, table, kill, sleep, now, managed, where, bool(why), own=[os.getpid()])
-            rule = agent_plan.load(home)['rules']['idle-servers']   # 11-10: the user can make it always, and sooner
+            rule = plan['rules']['idle-servers']   # 11-10: the user can make it always, and sooner
             if clients is not None and (rule['action'] == 'auto' or rule['action'] == 'tight' and why):
+                def keep(pid):
+                    try:
+                        cwd = O.seen_where(state, table, [pid] + [int(p) for p in state.get('looks', {}) if int(p) in table], run)[pid][0]
+                    except (OSError, subprocess.SubprocessError, KeyError):
+                        cwd = None
+                    return wanted(state, home, cfg, plan, table, cwd, managed, now, whole_task=rule['action'] == 'tight')
                 result['stopped'] += idle_servers(state, table, kill, sleep, now, managed, own=[os.getpid()],
-                                                  hours=rule['params']['quiet_hours'])
+                                                  hours=rule['params']['quiet_hours'], keep=keep)
     if why and table is not None:
-        result['paused'] = queue(state, table, kill, now, own=[os.getpid()], sizes=sizes)
+        if queueing:
+            result['paused'] = queue(state, table, kill, now, own=[os.getpid()], sizes=sizes, serving=served_now)
         quiet = now - state.get('noticed_at', 0) >= NOTICE_GAP
         if not state.get('episode'):
             state['episode'] = dict(since=now, why=why)
@@ -444,8 +541,6 @@ def tick(home, now=None, run=subprocess.run, table=None, kill=os.kill, sleep=tim
         acted = dict(at=now, stopped=len(result['stopped']), paused=len(result['paused']), names=names[:6])
         state['acted'] = (state.get('acted', []) + [acted])[-20:]
     save(home, state)
-    if emergency_tick is not None:
-        result['emergency'] = emergency_tick(home, now)
     return result
 
 
@@ -565,4 +660,5 @@ def status(home, now=None):
                 pressure={1: '正常', 2: '警告', 4: '严重'}.get(last.get('pressure'), '未知'), swap_gib=last.get('swap_used'),
                 source=source,
                 queued=[dict(name=p['name'], gib=p['gib'], minutes=round((now - p['since']) / 60)) for p in state.get('paused', [])],
-                acted=state.get('acted', [])[-5:], who=who_lines)
+                acted=state.get('acted', [])[-5:], who=who_lines,
+                kept_servers=state.get('held', []))

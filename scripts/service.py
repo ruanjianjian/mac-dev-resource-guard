@@ -34,7 +34,8 @@ import plan as space_plan
 import updater
 from storage import Activity
 
-LABELS = {'memory': 'local.dev-resource-guard.memory', 'storage': 'local.dev-resource-guard.storage'}
+LABELS = {'memory': 'local.dev-resource-guard.memory', 'storage': 'local.dev-resource-guard.storage',
+          'watch': 'local.dev-resource-guard.watch'}   # only beside someone's own memory job that does not watch
 # launchd wakes the storage job often; each part keeps its own pace inside tick_storage.
 STORAGE_WAKE_SECONDS = 300
 CACHE_INTERVAL = 12 * 3600
@@ -53,7 +54,7 @@ def schedulers(home, kind):
                 args = body.get('ProgramArguments', [])
                 text = ' '.join(args) + ' ' + body.get('Program', '')
                 label = body.get('Label', '')
-                matches = ('dev-' + kind in text or
+                matches = (kind != 'watch' and 'dev-' + kind in text or
                            kind == 'memory' and 'dev-idle-cleanup' in label or
                            label == LABELS[kind])
                 if not matches:
@@ -67,6 +68,38 @@ def schedulers(home, kind):
             except (OSError, ValueError, TypeError):
                 continue
     return result
+
+
+def watches(job):
+    """Whether a memory job also runs proactive-watch. 12-23: a job set up before the watch existed was kept as it was,
+    the installation said 「active」, and nothing had watched the memory of that Mac since."""
+    try:
+        args = plistlib.loads(Path(job['path']).read_bytes()).get('ProgramArguments', [])
+        for path in (Path(a) for a in args if Path(a).name in ('dev_memory.py', 'dev-memory', 'dev-memory.py', 'resource-guard-memory')):
+            text = path.read_text(errors='replace')
+            inner = re.findall(r'/[^\s\'"]+\.py', text) if text.startswith('#!/bin/sh') else []
+            if any('proactive_watch(' in t for t in [text] + [Path(p).read_text(errors='replace') for p in inner]):
+                return True
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def keep_watching(home, runtime):
+    """proactive-watch AC-09: the memory of this Mac is watched each minute whoever runs the memory job; a job of our
+    own does it beside one that does not, and goes when it is no longer needed."""
+    others = [j for j in schedulers(home, 'memory') if not j['ours']]
+    if others and not any(watches(j) for j in others):
+        return enable_job(home, 'watch', runtime)
+    path = home / 'Library/LaunchAgents' / (LABELS['watch'] + '.plist')
+    if path.is_file():
+        try:
+            stop_idle_job(f'gui/{os.getuid()}', LABELS['watch'])
+        except ValueError:
+            return {'kind': 'watch', 'removed': False}   # in the middle of its minute; both at once wait for each other
+        path.unlink()
+        return {'kind': 'watch', 'removed': True}
+    return None
 
 
 def state_root(home):
@@ -217,11 +250,15 @@ def enable_job(home, kind, runtime):
     app_tick = [str(home/APP_EXECUTABLE), '--run-tick']
     if kind == 'storage':
         command = app_tick if (home/APP_EXECUTABLE).is_file() else wrapper_tick
+    elif kind == 'watch':
+        command = [str(home/'.local/bin/resource-guard-service'), 'tick-watch']
     else:
         command = [str(home/'.local/bin/resource-guard-memory'), 'tick']
     body = dict(Label=label, ProgramArguments=command, StartInterval=STORAGE_WAKE_SECONDS if kind == 'storage' else 60,
                 RunAtLoad=True, EnvironmentVariables={'HOME': str(home), 'PATH': os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin')},
                 StandardOutPath='/dev/null', StandardErrorPath=str(state_root(home)/(kind+'-scheduler.err')))
+    if kind == 'watch':
+        body['Nice'] = 10   # it looks while the Mac is busiest: builds go first
     # Do not boot out a running job during an upgrade. It finishes with the old code.
     migrated = False
     if existing and existing[0]['loaded']:
@@ -246,6 +283,17 @@ def enable_job(home, kind, runtime):
             # Same command, older pace (1.3 ran every 12 hours): reload only while idle.
             stop_idle_job(domain, label)
             migrated = True
+        elif command == app_tick:
+            # launchd holds a job to the signature its app had when it was registered: with the new build in place macOS
+            # killed it at launch, round after round (12-22 one round lost, 12-23 until it was registered again).
+            for wait in (2, 2, 2, 0):
+                try:
+                    stop_idle_job(domain, label)
+                    migrated = True
+                    body['EnvironmentVariables'] = previous.get('EnvironmentVariables', body['EnvironmentVariables'])
+                    break
+                except ValueError:   # a round that just woke up: it finds the lock taken and leaves
+                    time.sleep(wait)
         if not migrated:
             return {'kind': kind, 'reused': existing}
     def write_plist(value):
@@ -299,6 +347,9 @@ def activate(home):
                                check=True, capture_output=True)
             for kind in ('memory', 'storage'):
                 receipt['jobs'].append(enable_job(home, kind, runtime))
+            watching = keep_watching(home, runtime)
+            if watching:
+                receipt['jobs'].append(watching)
             receipt['status'] = 'active'
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             receipt.update(status='partial', error=str(error))
@@ -1134,7 +1185,7 @@ def update_now(home, fetch=None, run=subprocess.run):
 
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('action', choices=['activate', 'tick-storage', 'integrate', 'plan', 'target', 'agent-app', 'mole-guard', 'prune', 'enable', 'update',
+    p=argparse.ArgumentParser(); p.add_argument('action', choices=['activate', 'tick-storage', 'tick-watch', 'integrate', 'plan', 'target', 'agent-app', 'mole-guard', 'prune', 'enable', 'update',
                                                                     'memory', 'rules', 'rule', 'keep', 'setting', 'review', 'emergency', 'watch', 'env'])
     p.add_argument('value', nargs='?', help='target: GB to keep free; agent-app: antigravity, claude or codex; mole-guard: remove; rule/setting: its name')
     p.add_argument('more', nargs='*', help='rule: new action, lock or unlock; setting: new value, lock or unlock; keep: the path')
@@ -1174,6 +1225,9 @@ def main():
                                     note='用户要求把 {} 设成 {}'.format(a.value, value))
     elif a.action == 'emergency':
         result = emergency_command(home, a)
+    elif a.action == 'tick-watch':   # memory only: the agent and the simulators stay with the storage job
+        watch.tick(home)
+        return
     elif a.action == 'watch':
         result = watch_command(home, a.value)
     elif a.action in ('plan', 'agent-app'):
